@@ -4,6 +4,8 @@ Protocol (state this in the README):
   * prediction mu is upsampled to GT resolution, depth = exp(mu), clipped to [1e-3, 10] m
   * metrics only on `eval` pixels = valid depth in (1e-3, 10) AND Eigen crop
   * each metric is computed per image, then averaged over images
+  * nll = Gaussian NLL of the GT log-depth under the predicted (mu, s), same
+    eval pixels, per image then mean. Lower = better uncertainty AND accuracy.
 
 Standalone:
     uv run python -m mp1.evaluate --ckpt runs/<name>/last.ckpt
@@ -18,6 +20,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from mp1.data import NYUv2
+from mp1.losses import gaussian_nll_loss
 from mp1.metrics import depth_metrics
 
 
@@ -39,11 +42,16 @@ def evaluate(model, loader, device: str, max_batches: int | None = None) -> dict
         image = batch["image"].to(device)
         gt = batch["depth"]
         with torch.autocast(device, dtype=amp_dtype(), enabled=device == "cuda"):
-            mu, _ = model(image, out_hw=gt.shape[-2:])
-        pred = torch.exp(mu.float().cpu()).clamp(1e-3, 10.0)
+            mu, s = model(image, out_hw=gt.shape[-2:])
+        mu, s = mu.float().cpu(), s.float().cpu()
+        pred = torch.exp(mu).clamp(1e-3, 10.0)
         for i in range(pred.shape[0]):
-            if batch["eval"][i, 0].any():
-                per_image.append(depth_metrics(pred[i, 0], gt[i, 0], batch["eval"][i, 0]))
+            m = batch["eval"][i : i + 1]                       # (1,1,H,W)
+            if m.any():
+                rec = depth_metrics(pred[i, 0], gt[i, 0], m[0, 0])
+                rec["nll"] = gaussian_nll_loss(mu[i : i + 1], s[i : i + 1],
+                                               gt[i : i + 1], m).item()
+                per_image.append(rec)
     model.train()
     return {k: float(np.mean([m[k] for m in per_image])) for k in per_image[0]}
 
