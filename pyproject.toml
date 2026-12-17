@@ -1,0 +1,30 @@
+[project]
+name = "mp1-depth-uncertainty"
+version = "0.1.0"
+description = "Monocular depth with calibrated uncertainty on a frozen DINOv3 backbone (NYUv2)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "torch>=2.5",
+    "transformers>=4.56",   # first release with DINOv3 support
+    "huggingface_hub",      # `hf auth login` for the gated DINOv3 weights
+    "h5py",                 # NYUv2 labeled .mat is HDF5 (MATLAB v7.3)
+    "scipy",                # splits.mat is MATLAB v5 -> scipy.io.loadmat
+    "numpy",
+    "pillow",
+    "matplotlib",
+    "tqdm",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "mp1"
