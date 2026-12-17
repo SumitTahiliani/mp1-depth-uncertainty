@@ -1,69 +1,96 @@
-"""Eval harness: NYUv2 Eigen test (654 images), per-image metrics then mean.
+"""Eval harness: per-image depth metrics + NLL, and per-depth-bin diagnostics.
 
 Protocol (state this in the README):
-  * prediction mu is upsampled to GT resolution, depth = exp(mu), clipped to [1e-3, 10] m
-  * metrics only on `eval` pixels = valid depth in (1e-3, 10) AND Eigen crop
-  * each metric is computed per image, then averaged over images
-  * nll = Gaussian NLL of the GT log-depth under the predicted (mu, s), same
-    eval pixels, per image then mean. Lower = better uncertainty AND accuracy.
+  * full-frame input; mu upsampled to GT resolution; depth = exp(mu) clipped to [1e-3, 10] m
+  * metrics on `eval` pixels = valid depth in (1e-3, 10) AND Eigen crop
+  * abs_rel / rmse / delta1 / nll: per image, then mean over images
+  * per-bin diagnostics (bins by GT depth, metres): POOLED over all pixels in the
+    bin across the split (per-image bins are often empty). For each bin:
+      absrel_<bin>, rmse_<bin>  how wrong we are at that range
+      s_<bin>                   mean predicted log-variance at that range
+      frac_<bin>                share of eval pixels in that bin
+    "NLL gives up on far pixels" shows up as rmse_6-10 rising while s_6-10 rises.
 
-Standalone:
-    uv run python -m mp1.evaluate --ckpt runs/<name>/last.ckpt
+Splits:
+  * val  = scene-disjoint frames held out from the BTS training rooms (all tuning)
+  * test = the 654 Eigen frames (FINAL tables only; never used to pick anything)
+
+Final test numbers for a finished run:
+    uv run python -m mp1.evaluate --ckpt runs/<name>/last.ckpt --split test
 """
 
 import argparse
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from mp1.data import NYUv2
+from mp1.data import NYUv2, read_sync_pairs, split_sync_scenes
 from mp1.losses import gaussian_nll_loss
 from mp1.metrics import depth_metrics
+
+DEPTH_BINS = [(0.0, 2.0), (2.0, 4.0), (4.0, 6.0), (6.0, 10.0)]
 
 
 def amp_dtype() -> torch.dtype:
     """Mixed-precision dtype for this GPU. bfloat16 on Ampere+ (L4, RTX 4060);
     float16 on older GPUs (T4), which have no native bfloat16. float16 has a much
     smaller range, so TRAINING with it needs a GradScaler (see train.py)."""
-    return torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False) \
-        else torch.float16
+    return torch.bfloat16 if torch.cuda.is_available() and \
+        torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
 
 
 @torch.no_grad()
-def evaluate(model, loader, device: str, max_batches: int | None = None) -> dict[str, float]:
+def evaluate(model, loader, device: str) -> dict[str, float]:
     model.eval()
     per_image: list[dict[str, float]] = []
-    for bi, batch in enumerate(tqdm(loader, desc="eval", leave=False)):
-        if max_batches is not None and bi >= max_batches:
-            break
-        image = batch["image"].to(device)
-        gt = batch["depth"]
+    # pooled per-bin accumulators: [sum |e|/gt, sum e^2, sum s, pixel count]
+    acc = {b: np.zeros(4) for b in DEPTH_BINS}
+
+    for batch in tqdm(loader, desc="eval", leave=False):
+        image, gt = batch["image"].to(device), batch["depth"]
         with torch.autocast(device, dtype=amp_dtype(), enabled=device == "cuda"):
             mu, s = model(image, out_hw=gt.shape[-2:])
         mu, s = mu.float().cpu(), s.float().cpu()
         pred = torch.exp(mu).clamp(1e-3, 10.0)
+
         for i in range(pred.shape[0]):
             m = batch["eval"][i : i + 1]                       # (1,1,H,W)
-            if m.any():
-                rec = depth_metrics(pred[i, 0], gt[i, 0], m[0, 0])
-                rec["nll"] = gaussian_nll_loss(mu[i : i + 1], s[i : i + 1],
-                                               gt[i : i + 1], m).item()
-                per_image.append(rec)
+            if not m.any():
+                continue
+            rec = depth_metrics(pred[i, 0], gt[i, 0], m[0, 0])
+            rec["nll"] = gaussian_nll_loss(mu[i : i + 1], s[i : i + 1], gt[i : i + 1], m).item()
+            per_image.append(rec)
+
+        msk = batch["eval"]
+        g, p, sv = gt[msk], pred[msk], s.clamp(-10, 10)[msk]
+        for lo, hi in DEPTH_BINS:
+            sel = (g >= lo) & (g < hi)
+            if sel.any():
+                e = p[sel] - g[sel]
+                acc[(lo, hi)] += [(e.abs() / g[sel]).sum().item(), (e ** 2).sum().item(),
+                                  sv[sel].sum().item(), sel.sum().item()]
+
     model.train()
-    return {k: float(np.mean([m[k] for m in per_image])) for k in per_image[0]}
+    out = {k: float(np.mean([r[k] for r in per_image])) for k in per_image[0]}
+    total = sum(a[3] for a in acc.values())
+    for (lo, hi), (sabs, ssq, ss, n) in acc.items():
+        if n > 0:
+            tag = f"{lo:g}-{hi:g}"
+            out.update({f"absrel_{tag}": sabs / n, f"rmse_{tag}": (ssq / n) ** 0.5,
+                        f"s_{tag}": ss / n, f"frac_{tag}": n / total})
+    return out
 
 
-def make_test_loader(data_root: str, image_hw=None, batch_size: int = 4, workers: int = 4,
-                     split: str = "test", limit: int | None = None):
-    """Full-frame, Eigen-masked eval loader. split="train" + limit=N gives a
-    train-distribution check (labeled train frames come from training scenes)."""
-    ds = NYUv2.labeled(data_root, split, image_hw=image_hw)
-    if limit is not None:
-        ds = torch.utils.data.Subset(ds, range(min(limit, len(ds))))
+def make_loader(pairs_or_ds, image_hw=None, batch_size: int = 4, workers: int = 4) -> DataLoader:
+    """Full frame (480x640), no crop, no augmentation: the same view for val and test."""
+    ds = pairs_or_ds if isinstance(pairs_or_ds, NYUv2) else NYUv2(pairs_or_ds, image_hw=image_hw)
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=workers)
+
+
+def make_test_loader(data_root: str, image_hw=None, **kw) -> DataLoader:
+    return make_loader(NYUv2.labeled(data_root, "test", image_hw=image_hw), **kw)
 
 
 def main() -> None:
@@ -71,7 +98,10 @@ def main() -> None:
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
-    ap.add_argument("--data-root", default="data/nyuv2")
+    ap.add_argument("--split", choices=["val", "test"], default="val")
+    ap.add_argument("--data-root", default=None, help="override the run's labeled root")
+    ap.add_argument("--sync-root", default=None, help="override the run's sync root (val)")
+    ap.add_argument("--sync-filelist", default=None)
     args = ap.parse_args()
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
@@ -80,8 +110,16 @@ def main() -> None:
     model = DepthModel(cfg["preset"], cfg["final_norm_on"])
     model.head.load_state_dict(ck["head"])
     model.to(dev)
-    image_hw = tuple(cfg["image_hw"]) if cfg.get("image_hw") else None
-    print(evaluate(model, make_test_loader(args.data_root, image_hw), dev))
+    ihw = tuple(cfg["image_hw"]) if cfg.get("image_hw") else None
+
+    if args.split == "test":
+        loader = make_test_loader(args.data_root or cfg["data_root"], ihw)
+    else:
+        pairs = read_sync_pairs(args.sync_root or cfg["sync_root"],
+                                args.sync_filelist or cfg["sync_filelist"])
+        _, val, _ = split_sync_scenes(pairs, cfg["val_frac"], cfg["split_seed"])
+        loader = make_loader(val, ihw)
+    print({k: round(v, 4) for k, v in evaluate(model, loader, dev).items()})
 
 
 if __name__ == "__main__":

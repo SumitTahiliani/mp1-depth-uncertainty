@@ -3,9 +3,15 @@
 Config = the argparse defaults below; every run saves its full config to
 runs/<name>/config.json, so a run is reproducible from that file alone.
 
-Logging: one JSON line per epoch in runs/<name>/log.jsonl (train loss + val metrics).
-"Val" = the 654-image Eigen test set, evaluated every epoch for monitoring only.
-We report the LAST epoch, never the best one -> no model selection on test.
+Logging: one JSON line per epoch in runs/<name>/log.jsonl:
+  * train_loss       the optimised loss (NLL / SILog), averaged over the epoch
+  * train_mu_logmse  mean (mu - log gt)^2 on training batches: accuracy of mu
+                     ALONE, comparable across losses (NLL's value isn't)
+  * val metrics      scene-disjoint val split (rooms held out from training)
+  * train_* metrics  a fixed subset of training frames, scored exactly like val
+The 654 Eigen test frames are NOT touched during training: final tables come from
+`python -m mp1.evaluate --split test` on the finished run. We report the LAST
+epoch, never the best one.
 
 Checkpointing: runs/<name>/last.ckpt after every epoch (head weights, optimizer,
 scheduler, epoch). Re-running the same command with --resume continues from it,
@@ -22,6 +28,7 @@ Examples:
 import argparse
 import json
 import math
+import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,8 +37,8 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from mp1.data import RAW_VALID_BOX, NYUv2
-from mp1.evaluate import amp_dtype, evaluate, make_test_loader
+from mp1.data import RAW_VALID_BOX, NYUv2, read_sync_pairs, room_id, split_sync_scenes
+from mp1.evaluate import amp_dtype, evaluate, make_loader
 from mp1.losses import gaussian_nll_loss, silog_loss
 from mp1.model import DepthModel
 
@@ -60,8 +67,11 @@ class Config:
     max_steps: int | None = None          # cap steps per epoch (smoke tests)
     runs_dir: str = "runs"
     resume: bool = False
-    eval_train_n: int = 200               # labeled TRAIN frames scored each epoch (0 = off):
-                                          # train vs test AbsRel separates overfitting from a bad loss
+    val_frac: float = 0.1                 # share of ROOMS held out for validation
+    split_seed: int = 0                   # fixed -> every run sees the same split
+    val_max_frames: int = 600
+    train_eval_n: int = 300               # training frames scored like val (0 = off)
+    mu_warmup_epochs: int = 0             # NLL only: train mu with SILog for the first k epochs
 
 
 def parse_args() -> Config:
@@ -79,21 +89,43 @@ def parse_args() -> Config:
     return Config(**vars(ap.parse_args()))
 
 
-def build_train_set(cfg: Config) -> NYUv2:
-    kw = dict(crop_hw=tuple(cfg.crop_hw), train=True,
-              image_hw=tuple(cfg.image_hw) if cfg.image_hw else None)
+def build_datasets(cfg: Config):
+    """Returns (train_ds, val_pairs, train_eval_pairs). Val rooms come from the BTS
+    list in BOTH modes, so the 795-frame ablation is scored on the same val set."""
+    ihw = tuple(cfg.image_hw) if cfg.image_hw else None
+    kw = dict(crop_hw=tuple(cfg.crop_hw), train=True, image_hw=ihw)
+    pairs = read_sync_pairs(cfg.sync_root, cfg.sync_filelist)
+    train_pairs, val_pairs, train_eval = split_sync_scenes(
+        pairs, cfg.val_frac, cfg.split_seed, cfg.val_max_frames, cfg.train_eval_n)
     if cfg.train_data == "sync":
-        return NYUv2.sync(cfg.sync_root, cfg.sync_filelist, **kw)
-    # labeled frames have the same Kinect border as raw ones -> same pre-crop
-    return NYUv2.labeled(cfg.data_root, "train", pre_crop=RAW_VALID_BOX, **kw)
+        return NYUv2(train_pairs, pre_crop=RAW_VALID_BOX, **kw), val_pairs, train_eval
+
+    # 795 labeled frames: drop any from val rooms (needs splits/nyuv2_labeled_scenes.txt)
+    labeled = NYUv2.labeled(cfg.data_root, "train", pre_crop=RAW_VALID_BOX, **kw)
+    scenes_file = Path("splits/nyuv2_labeled_scenes.txt")
+    if scenes_file.exists():
+        scene = dict(l.split() for l in scenes_file.read_text().splitlines())
+        val_rooms = {room_id(p[0]) for p in val_pairs}
+        labeled.pairs = [p for p in labeled.pairs
+                         if re.sub(r"[a-z]+$", "", scene[p[0].stem]) not in val_rooms]
+    else:
+        print("WARNING: no splits/nyuv2_labeled_scenes.txt -> labeled train may overlap val rooms")
+    return labeled, val_pairs, []
 
 
-def compute_loss(cfg: Config, mu, s, batch, device):
+def compute_loss(cfg: Config, mu, s, batch, device, epoch: int):
     gt, valid = batch["depth"].to(device), batch["valid"].to(device)
     mu, s = mu.float(), s.float()          # losses in fp32 (exp/log under bf16 is lossy)
-    if cfg.loss == "nll":
+    if cfg.loss == "nll" and epoch >= cfg.mu_warmup_epochs:
         return gaussian_nll_loss(mu, s, gt, valid, beta=cfg.beta)
     return silog_loss(mu, gt, valid, lam=cfg.silog_lambda)
+
+
+@torch.no_grad()
+def mu_logmse(mu, batch, device) -> float:
+    """(mu - log gt)^2 over valid pixels: mu's accuracy, independent of the loss used."""
+    gt, valid = batch["depth"].to(device), batch["valid"].to(device)
+    return ((mu.float()[valid] - torch.log(gt[valid])) ** 2).mean().item()
 
 
 def main() -> None:
@@ -104,19 +136,18 @@ def main() -> None:
     run.mkdir(parents=True, exist_ok=True)
     (run / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
 
-    train_ds = build_train_set(cfg)
+    train_ds, val_pairs, train_eval_pairs = build_datasets(cfg)
     train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True,
                           num_workers=cfg.workers, drop_last=True, pin_memory=True,
                           persistent_workers=cfg.workers > 0)
     ihw = tuple(cfg.image_hw) if cfg.image_hw else None
-    test_dl = make_test_loader(cfg.data_root, ihw, workers=min(cfg.workers, 4))
-    train_eval_dl = (make_test_loader(cfg.data_root, ihw, workers=min(cfg.workers, 4),
-                                      split="train", limit=cfg.eval_train_n)
-                     if cfg.eval_train_n > 0 else None)
+    ew = min(cfg.workers, 4)
+    val_dl = make_loader(val_pairs, ihw, workers=ew)
+    train_eval_dl = make_loader(train_eval_pairs, ihw, workers=ew) if train_eval_pairs else None
 
     model = DepthModel(cfg.preset, cfg.final_norm_on).to(dev)
     params = model.trainable_parameters()
-    print(f"train {len(train_ds)} imgs | test {len(test_dl.dataset)} imgs | "
+    print(f"train {len(train_ds)} imgs | val {len(val_pairs)} imgs (held-out rooms) | "
           f"trainable params {sum(p.numel() for p in params):,}")
 
     steps_per_epoch = min(len(train_dl), cfg.max_steps or len(train_dl))
@@ -146,7 +177,7 @@ def main() -> None:
 
     model.train()
     for epoch in range(start_epoch, cfg.epochs):
-        t0, running = time.time(), 0.0
+        t0, running, running_mse = time.time(), 0.0, 0.0
         pbar = tqdm(train_dl, total=steps_per_epoch, desc=f"epoch {epoch}")
         for step, batch in enumerate(pbar):
             if step >= steps_per_epoch:
@@ -154,7 +185,8 @@ def main() -> None:
             image = batch["image"].to(dev, non_blocking=True)
             with torch.autocast(dev, dtype=dtype, enabled=dev == "cuda"):
                 mu, s = model(image, out_hw=batch["depth"].shape[-2:])
-            loss = compute_loss(cfg, mu, s, batch, dev)
+            loss = compute_loss(cfg, mu, s, batch, dev, epoch)
+            running_mse += mu_logmse(mu, batch, dev)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at epoch {epoch} step {step}")
             opt.zero_grad(set_to_none=True)
@@ -167,8 +199,9 @@ def main() -> None:
             running += loss.item()
             pbar.set_postfix(loss=f"{running / (step + 1):.4f}", lr=f"{sched.get_last_lr()[0]:.1e}")
 
-        val = evaluate(model, test_dl, dev)
+        val = evaluate(model, val_dl, dev)
         rec = {"epoch": epoch, "train_loss": running / steps_per_epoch,
+               "train_mu_logmse": running_mse / steps_per_epoch,
                "minutes": (time.time() - t0) / 60, **val}
         if train_eval_dl is not None:
             rec.update({f"train_{k}": v for k, v in evaluate(model, train_eval_dl, dev).items()})

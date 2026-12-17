@@ -33,7 +33,13 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw", type=Path, default=Path("data/raw"))
     ap.add_argument("--out", type=Path, default=Path("data/nyuv2"))
+    ap.add_argument("--scenes-only", action="store_true",
+                    help="only write splits/nyuv2_labeled_scenes.txt (frame id -> scene)")
     args = ap.parse_args()
+
+    if args.scenes_only:
+        write_scene_names(args.raw / "nyu_depth_v2_labeled.mat", Path("splits/nyuv2_labeled_scenes.txt"))
+        return
 
     splits = scipy.io.loadmat(args.raw / "splits.mat")
     split_idx = {
@@ -56,6 +62,18 @@ def main() -> None:
                 Image.fromarray(d_mm).save(args.out / split / "depth" / name)
 
     print("done:", {s: len(v) for s, v in split_idx.items()})
+
+
+def write_scene_names(mat_path: Path, out: Path) -> None:
+    """The labeled set's 'scenes' field (e.g. 'kitchen_0028b') per frame, so the
+    795-frame ablation can drop frames from rooms held out for validation.
+    MATLAB cell arrays of strings arrive in h5py as object references to uint16 char arrays."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(mat_path, "r") as f:
+        refs = f["scenes"][0]
+        names = ["".join(chr(c) for c in f[r][:].ravel()) for r in refs]
+    out.write_text("".join(f"{i + 1:05d} {n}\n" for i, n in enumerate(names)))
+    print(f"wrote {len(names)} scene names to {out}; first: {names[0]}")
 
 
 if __name__ == "__main__":

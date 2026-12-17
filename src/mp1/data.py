@@ -24,6 +24,8 @@ RESIZING the image only; depth stays at full resolution and the model's output
 is upsampled to it.
 """
 
+import random
+import re
 from pathlib import Path
 
 import numpy as np
@@ -72,18 +74,9 @@ class NYUv2(Dataset):
 
     @classmethod
     def sync(cls, root: str | Path, filelist: str | Path, **kw) -> "NYUv2":
-        """root = folder that contains the unzipped scene folders (kitchen_0028b/, ...).
-        filelist lines: '/kitchen_0028b/rgb_00045.jpg /kitchen_0028b/sync_depth_00045.png 518.8579'
-        (the 3rd column is the focal length; unused here)."""
-        root = Path(root)
-        pairs = []
-        for line in Path(filelist).read_text().splitlines():
-            parts = line.split()
-            if len(parts) < 2 or parts[1] == "None":
-                continue
-            pairs.append((root / parts[0].lstrip("/"), root / parts[1].lstrip("/")))
+        """All frames of the BTS list (no split). Training sets use split_sync_scenes()."""
         kw.setdefault("pre_crop", RAW_VALID_BOX)
-        return cls(pairs, **kw)
+        return cls(read_sync_pairs(root, filelist), **kw)
 
     # ---------- item ----------
     def __len__(self) -> int:
@@ -128,3 +121,52 @@ class NYUv2(Dataset):
 
         return {"image": image, "depth": depth_t, "valid": valid, "eval": eval_mask,
                 "rgb": rgb_t, "name": rgb_p.stem}
+
+
+# ---------------- scene-disjoint split of the BTS training list ----------------
+
+def read_sync_pairs(root: str | Path, filelist: str | Path) -> list[tuple[Path, Path]]:
+    """root = folder with the unzipped scene folders (kitchen_0028b/, ...).
+    filelist lines: '/kitchen_0028b/rgb_00045.jpg /kitchen_0028b/sync_depth_00045.png 518.8579'
+    (3rd column = focal length, unused here)."""
+    root = Path(root)
+    pairs = []
+    for line in Path(filelist).read_text().splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[1] == "None":
+            continue
+        pairs.append((root / parts[0].lstrip("/"), root / parts[1].lstrip("/")))
+    return pairs
+
+
+def room_id(rgb_path: Path) -> str:
+    """'kitchen_0028b' -> 'kitchen_0028'. NYU recorded some rooms in several
+    sessions (suffix a/b/c...). They show the SAME room, so they must land on the
+    same side of the split, otherwise val leaks training content."""
+    return re.sub(r"[a-z]+$", "", rgb_path.parent.name)
+
+
+def split_sync_scenes(pairs, val_frac: float = 0.1, seed: int = 0,
+                      val_max_frames: int = 600, train_eval_frames: int = 300):
+    """Hold out whole ROOMS for validation.
+
+    Returns (train_pairs, val_pairs, train_eval_pairs):
+      train_pairs      : all frames of the training rooms        -> training
+      val_pairs        : <= val_max_frames, evenly subsampled from held-out rooms
+                         (consecutive video frames are near-duplicates, so
+                         subsampling loses little and keeps eval fast)
+      train_eval_pairs : a fixed random subset of train_pairs, scored like val:
+                         train-vs-val gap = overfitting; both bad = loss problem
+    Deterministic for a given seed, so every run uses the same split.
+    """
+    rng = random.Random(seed)
+    rooms = sorted({room_id(p[0]) for p in pairs})
+    rng.shuffle(rooms)
+    val_rooms = set(rooms[: max(1, round(val_frac * len(rooms)))])
+
+    train = [p for p in pairs if room_id(p[0]) not in val_rooms]
+    val_all = [p for p in pairs if room_id(p[0]) in val_rooms]
+    step = max(1, len(val_all) // val_max_frames)
+    val = val_all[::step][:val_max_frames]
+    train_eval = rng.sample(train, min(train_eval_frames, len(train)))
+    return train, val, train_eval
