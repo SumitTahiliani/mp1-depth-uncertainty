@@ -56,8 +56,13 @@ def evaluate(model, loader, device: str, max_batches: int | None = None) -> dict
     return {k: float(np.mean([m[k] for m in per_image])) for k in per_image[0]}
 
 
-def make_test_loader(data_root: str, image_hw=None, batch_size: int = 4, workers: int = 4):
-    ds = NYUv2.labeled(data_root, "test", image_hw=image_hw)
+def make_test_loader(data_root: str, image_hw=None, batch_size: int = 4, workers: int = 4,
+                     split: str = "test", limit: int | None = None):
+    """Full-frame, Eigen-masked eval loader. split="train" + limit=N gives a
+    train-distribution check (labeled train frames come from training scenes)."""
+    ds = NYUv2.labeled(data_root, split, image_hw=image_hw)
+    if limit is not None:
+        ds = torch.utils.data.Subset(ds, range(min(limit, len(ds))))
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=workers)
 
 

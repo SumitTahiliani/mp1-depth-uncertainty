@@ -60,6 +60,8 @@ class Config:
     max_steps: int | None = None          # cap steps per epoch (smoke tests)
     runs_dir: str = "runs"
     resume: bool = False
+    eval_train_n: int = 200               # labeled TRAIN frames scored each epoch (0 = off):
+                                          # train vs test AbsRel separates overfitting from a bad loss
 
 
 def parse_args() -> Config:
@@ -106,8 +108,11 @@ def main() -> None:
     train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True,
                           num_workers=cfg.workers, drop_last=True, pin_memory=True,
                           persistent_workers=cfg.workers > 0)
-    test_dl = make_test_loader(cfg.data_root, tuple(cfg.image_hw) if cfg.image_hw else None,
-                               workers=min(cfg.workers, 4))
+    ihw = tuple(cfg.image_hw) if cfg.image_hw else None
+    test_dl = make_test_loader(cfg.data_root, ihw, workers=min(cfg.workers, 4))
+    train_eval_dl = (make_test_loader(cfg.data_root, ihw, workers=min(cfg.workers, 4),
+                                      split="train", limit=cfg.eval_train_n)
+                     if cfg.eval_train_n > 0 else None)
 
     model = DepthModel(cfg.preset, cfg.final_norm_on).to(dev)
     params = model.trainable_parameters()
@@ -165,12 +170,17 @@ def main() -> None:
         val = evaluate(model, test_dl, dev)
         rec = {"epoch": epoch, "train_loss": running / steps_per_epoch,
                "minutes": (time.time() - t0) / 60, **val}
+        if train_eval_dl is not None:
+            rec.update({f"train_{k}": v for k, v in evaluate(model, train_eval_dl, dev).items()})
         print(json.dumps(rec))
         with open(run / "log.jsonl", "a") as f:
             f.write(json.dumps(rec) + "\n")
         torch.save({"head": model.head.state_dict(), "opt": opt.state_dict(),
                     "sched": sched.state_dict(), "epoch": epoch, "config": asdict(cfg)},
                    ckpt_path)
+        # small per-epoch snapshot (head + config only) for later analysis of any epoch
+        torch.save({"head": model.head.state_dict(), "epoch": epoch, "config": asdict(cfg)},
+                   run / f"epoch{epoch:02d}.ckpt")
 
 
 if __name__ == "__main__":
