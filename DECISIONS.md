@@ -38,7 +38,7 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 - **Why NLL:** it learns per-pixel aleatoric uncertainty with no uncertainty labels; the optimum is σ² = squared error.
 - **Why SILog as the baseline:** it's the standard NYU loss (BTS/AdaBins), with λ = 0.85 so most of it is scale-invariant. We use the square root but not ×10, since a constant factor makes no real difference with Adam.
 - **Problem found:** plain NLL "gives up". The μ-gradient is r/σ², so high-σ pixels (far range) stop learning, and the model lowers its loss through confidence, not accuracy.
-- **Evidence (old split, test set used only for monitoring, so not reportable):** NLL test AbsRel 0.126 → 0.139 → 0.185 over epochs 0–2 while train NLL fell (−0.93 → −1.45). A SILog control, identical except for the loss, improved 0.115 → 0.102 (train 0.113 → 0.093). So the loss is the cause, not the pipeline. Final val table (SILog / NLL / β-NLL / μ-warmup): TBD.
+- **Evidence (old split, test set used only for monitoring, so not reportable):** NLL test AbsRel 0.126 → 0.139 → 0.185 over epochs 0–2 while train NLL fell (−0.93 → −1.45). A SILog control, identical except for the loss, improved 0.115 → 0.102 (train 0.113 → 0.093). So the loss is the cause, not the pipeline. Final val table (SILog / NLL / β-NLL / μ-warmup): TBD. SILog on val (held-out rooms), epochs 0–4: AbsRel 0.122 / 0.116 / 0.123 / 0.119 / 0.119 while train μ log-MSE fell 0.034 → 0.008, so the head overfits the training rooms (val plateau ~0.119). The worst bin is 0–2 m (AbsRel 0.145–0.166), the range that matters for collisions.
 - **Alternatives / fixes:** β-NLL (β = 0.5; the detached σ^(2β) weight cancels part of 1/σ²); a μ-first warmup (SILog for epoch 0, then NLL); a detached-mean NLL (SILog trains μ, NLL trains s only).
 - **Follow-up:** "Why detach the β weight?" Otherwise the model could lower the loss by changing s *through the weight*, defeating its purpose.
 
@@ -67,3 +67,10 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 - **Why:** warmup protects the early steps, while Adam's moment estimates and BatchNorm's statistics are still noisy. Cosine decay settles the model at the end. Clipping caps NLL's gradient spikes (the 1/σ² factor). bf16 has fp32's range, so no scaler is needed; fp16 underflows small gradients without loss scaling. Losses are computed in fp32.
 - **Evidence:** about 6.6 it/s on an L4, about 8 min/epoch, 8 epochs within the 3 h cap. Checkpoints save the optimizer and scheduler state, so a resumed run is identical.
 - **Follow-up:** "Why save the optimizer state?" Adam's m and v set each parameter's step size. Without them, every parameter takes a full-LR step right after resuming.
+
+## 12. Sim deployment: focal normalisation for the Gazebo camera
+- **Why:** monocular metric depth is learned for NYU's focal length (518.9 px at 640×480). An object of height H at depth Z spans f·H/Z pixels, so a camera with a smaller f makes objects look smaller, and the model reads that as *farther away*.
+- **Numbers:** the TB4 sim camera is 320×240 with fx = 221.8 px (HFOV ≈ 71.6° vs NYU's ≈ 63.3°). Upsampled to 640×480, f = 443.5 px, so depth_true ≈ depth_pred × 443.5 / 518.9 = depth_pred × **0.855**. Without it, every obstacle reads about 17% too far away, which is the unsafe direction.
+- **Alternative:** median scaling against sensor depth. That needs ground-truth depth at runtime, so it's only usable for evaluation.
+- **Evidence:** TBD (sim AbsRel with vs without the factor).
+- **Follow-up:** "What else breaks the transfer?" Rendering vs real-image appearance, a different camera height and pitch, and lens distortion (zero in the sim).
