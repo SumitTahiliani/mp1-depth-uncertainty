@@ -38,7 +38,29 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 - **Why NLL:** it learns per-pixel aleatoric uncertainty with no uncertainty labels; the optimum is σ² = squared error.
 - **Why SILog as the baseline:** it's the standard NYU loss (BTS/AdaBins), with λ = 0.85 so most of it is scale-invariant. We use the square root but not ×10, since a constant factor makes no real difference with Adam.
 - **Problem found:** plain NLL "gives up". The μ-gradient is r/σ², so high-σ pixels (far range) stop learning, and the model lowers its loss through confidence, not accuracy.
-- **Evidence (old split, test set used only for monitoring, so not reportable):** NLL test AbsRel 0.126 → 0.139 → 0.185 over epochs 0–2 while train NLL fell (−0.93 → −1.45). A SILog control, identical except for the loss, improved 0.115 → 0.102 (train 0.113 → 0.093). So the loss is the cause, not the pipeline. Final val table (SILog / NLL / β-NLL / μ-warmup): TBD. SILog on val (held-out rooms), epochs 0–4: AbsRel 0.122 / 0.116 / 0.123 / 0.119 / 0.119 while train μ log-MSE fell 0.034 → 0.008, so the head overfits the training rooms (val plateau ~0.119). The worst bin is 0–2 m (AbsRel 0.145–0.166), the range that matters for collisions.
+- **Evidence (old split, test set used only for monitoring, so not reportable):** NLL test AbsRel 0.126 → 0.139 → 0.185 over epochs 0–2 while train NLL fell (−0.93 → −1.45). A SILog control, identical except for the loss, improved 0.115 → 0.102 (train 0.113 → 0.093). So the loss is the cause, not the pipeline. Final val table (SILog / NLL / β-NLL / μ-warmup): TBD. **SILog on val (held-out rooms), run `vitb_silog_l4_new`, 8 epochs.** Val AbsRel by epoch: 0.122 / 0.116 / 0.123 / 0.119 / 0.119 / 0.106 / 0.103 / **0.109**. **Reported (last epoch): AbsRel 0.109, RMSE 0.400, δ1 0.905.** Train-eval at the last epoch: AbsRel 0.071, δ1 0.984.
+  - *Correction to the earlier "overfitting plateau" reading:* val was flat at about 0.12 while the LR was high (1.9e-4 → 6e-5). It only improved once the cosine schedule took the LR below 3e-5 (epoch 5). So don't judge a run before the LR decays, and report the last epoch.
+  - The real generalisation gap is between rooms the model saw and new rooms: 0.071 vs 0.109.
+  - Epoch-to-epoch noise of about ±0.006 remains even at tiny LR. A likely cause is the head's BatchNorm running statistics, which keep updating whatever the LR is. Next step: check it by re-evaluating epoch 6 vs epoch 7.
+  - The worst bin is 0–2 m (last-epoch AbsRel 0.141 vs 0.088 at 2–4 m), the range that matters for collisions.
+- **Plain NLL on val, run `vitb_nll`, 8 epochs.** Val AbsRel by epoch: 0.119 / 0.153 / 0.126 / 0.112 / 0.137 / 0.107 / 0.112 / **0.117**. **Reported (last epoch): AbsRel 0.117, RMSE 0.425, δ1 0.888.** That is about 7% worse than SILog, and much noisier.
+  - Val NLL by epoch: −1.41 / −1.22 / −1.37 / −1.19 / −0.47 / −1.01 / −0.58 / **−0.10**, while the training loss kept falling (−0.92 → −2.17). The uncertainty overfits.
+  - **The predictions are overconfident.** Val s reached −5.3 to −6.0, so σ = e^{s/2} ≈ 0.05–0.07 in log-depth. That claims errors of about 5–7%, while the actual AbsRel is about 11%. The expected temperature is T ≈ 2–3, which `fit_temperature` should confirm.
+  - The ranking looks partly right: the 0–2 m bin has the highest σ, and it is also the worst-error bin. AUSE will measure this properly.
+  - On the val split the μ degradation is milder than on the old split (0.117, not 0.185). The pathology shows up mainly as overconfidence, not as μ collapsing.
+- **β-NLL on val, run `vitb_bnll` (β = 0.5), 8 epochs.** Val AbsRel by epoch: 0.129 / 0.132 / 0.163 / 0.111 / 0.133 / 0.111 / 0.108 / **0.114**. **Reported (last epoch): AbsRel 0.114, RMSE 0.417, δ1 0.897, val NLL −0.21.** σ is still overconfident (s ≈ −5.4 to −6.0).
+- **Val table (last epoch, one seed each):**
+
+  | loss | AbsRel | RMSE | δ1 | val NLL |
+  |---|---|---|---|---|
+  | SILog | 0.109 | 0.400 | 0.905 | (no σ trained) |
+  | NLL | 0.117 | 0.425 | 0.888 | −0.10 |
+  | β-NLL 0.5 | 0.114 | 0.417 | 0.897 | −0.21 |
+
+  - **The differences between losses are smaller than the epoch-to-epoch noise** (±0.006, with spikes up to +0.05 within a run).
+  - **All three runs got worse from epoch 6 to epoch 7 at an almost-zero LR** (0.103 → 0.109, 0.112 → 0.117, 0.108 → 0.114). NLL and β-NLL both spiked at epoch 4 with the same val NLL (−0.47 vs −0.48). The three runs share a seed, so they see the same batch order. This points to the head's BatchNorm running statistics (the BN on the Reassemble inputs), not to the loss.
+  - **Test without retraining:** `evaluate --precise-bn 200` recomputes the BN statistics as a plain average over 200 training batches. If epochs 6 and 7 agree once that's done, the BN hypothesis is confirmed.
+  - **Decision:** use β-NLL for the uncertainty model. It's the better of the two σ-learning losses on both AbsRel and NLL, and it has a known reason to help (the β weight). SILog stays as the accuracy baseline. Seed variance comes from the 3-seed ensemble. The μ-warmup run is skipped, because one more single-seed run can't be resolved against this noise.
 - **Alternatives / fixes:** β-NLL (β = 0.5; the detached σ^(2β) weight cancels part of 1/σ²); a μ-first warmup (SILog for epoch 0, then NLL); a detached-mean NLL (SILog trains μ, NLL trains s only).
 - **Follow-up:** "Why detach the β weight?" Otherwise the model could lower the loss by changing s *through the weight*, defeating its purpose.
 

@@ -26,7 +26,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from mp1.data import NYUv2, read_sync_pairs, split_sync_scenes
+from mp1.data import RAW_VALID_BOX, NYUv2, read_sync_pairs, split_sync_scenes
 from mp1.losses import gaussian_nll_loss
 from mp1.metrics import depth_metrics
 
@@ -83,6 +83,35 @@ def evaluate(model, loader, device: str) -> dict[str, float]:
     return out
 
 
+@torch.no_grad()
+def precise_bn(model, train_pairs, n_batches: int, crop_hw, image_hw, device: str,
+               batch_size: int = 8, workers: int = 4) -> None:
+    """Re-estimate the head's BatchNorm running stats as a plain average over
+    `n_batches` training batches (the "precise BN" trick from Detectron).
+
+    Why: during training, running stats are an EMA (momentum 0.1), so they mostly
+    reflect the last ~10 batches of the epoch. The eval result then depends on
+    which batches happened to come last. No weights change here; only the
+    running mean/var buffers are recomputed.
+    READ CAREFULLY: momentum=None turns the EMA into a cumulative average."""
+    bns = [m for m in model.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+    for bn in bns:
+        bn.reset_running_stats()
+        bn.momentum = None
+    ds = NYUv2(train_pairs, crop_hw=crop_hw, train=True, pre_crop=RAW_VALID_BOX,
+               image_hw=image_hw)
+    g = torch.Generator().manual_seed(123)
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=True, generator=g,
+                        num_workers=workers, drop_last=True)
+    model.train()                      # head BN uses batch stats; backbone stays eval
+    for i, batch in enumerate(tqdm(loader, total=n_batches, desc="precise-bn", leave=False)):
+        if i >= n_batches:
+            break
+        with torch.autocast(device, dtype=amp_dtype(), enabled=device == "cuda"):
+            model(batch["image"].to(device))
+    model.eval()
+
+
 def make_loader(pairs_or_ds, image_hw=None, batch_size: int = 4, workers: int = 4) -> DataLoader:
     """Full frame (480x640), no crop, no augmentation: the same view for val and test."""
     ds = pairs_or_ds if isinstance(pairs_or_ds, NYUv2) else NYUv2(pairs_or_ds, image_hw=image_hw)
@@ -102,6 +131,8 @@ def main() -> None:
     ap.add_argument("--data-root", default=None, help="override the run's labeled root")
     ap.add_argument("--sync-root", default=None, help="override the run's sync root (val)")
     ap.add_argument("--sync-filelist", default=None)
+    ap.add_argument("--precise-bn", type=int, default=0, metavar="N",
+                    help="recompute head BN stats over N train batches before eval (0 = off)")
     args = ap.parse_args()
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
@@ -112,12 +143,14 @@ def main() -> None:
     model.to(dev)
     ihw = tuple(cfg["image_hw"]) if cfg.get("image_hw") else None
 
+    pairs = read_sync_pairs(args.sync_root or cfg["sync_root"],
+                            args.sync_filelist or cfg["sync_filelist"])
+    train_pairs, val, _ = split_sync_scenes(pairs, cfg["val_frac"], cfg["split_seed"])
+    if args.precise_bn:
+        precise_bn(model, train_pairs, args.precise_bn, tuple(cfg["crop_hw"]), ihw, dev)
     if args.split == "test":
         loader = make_test_loader(args.data_root or cfg["data_root"], ihw)
     else:
-        pairs = read_sync_pairs(args.sync_root or cfg["sync_root"],
-                                args.sync_filelist or cfg["sync_filelist"])
-        _, val, _ = split_sync_scenes(pairs, cfg["val_frac"], cfg["split_seed"])
         loader = make_loader(val, ihw)
     print({k: round(v, 4) for k, v in evaluate(model, loader, dev).items()})
 
