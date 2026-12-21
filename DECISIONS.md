@@ -59,7 +59,18 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 
   - **The differences between losses are smaller than the epoch-to-epoch noise** (±0.006, with spikes up to +0.05 within a run).
   - **All three runs got worse from epoch 6 to epoch 7 at an almost-zero LR** (0.103 → 0.109, 0.112 → 0.117, 0.108 → 0.114). NLL and β-NLL both spiked at epoch 4 with the same val NLL (−0.47 vs −0.48). The three runs share a seed, so they see the same batch order. This points to the head's BatchNorm running statistics (the BN on the Reassemble inputs), not to the loss.
-  - **Test without retraining:** `evaluate --precise-bn 200` recomputes the BN statistics as a plain average over 200 training batches. If epochs 6 and 7 agree once that's done, the BN hypothesis is confirmed.
+  - **Test without retraining:** `evaluate --precise-bn 200` recomputes the BN statistics as a plain average over 200 training batches. Result on `vitb_silog`:
+
+    | ckpt | EMA BN (as trained) | precise BN |
+    |---|---|---|
+    | epoch 6 | 0.1032 | 0.1116 |
+    | epoch 7 | 0.1091 | 0.1066 |
+
+    - **The hypothesis is only partly confirmed.** Re-estimating the BN statistics alone, with no weight change, moves AbsRel by 0.003–0.008, which is as big as the gap between epochs. So BN statistics are a real noise source.
+    - Precise BN didn't make the two epochs agree, though, and it isn't better in general (epoch 6 got worse).
+    - **Conclusion:** a single-run, single-epoch val AbsRel has noise of about ±0.006. The loss differences in the table (0.109 / 0.114 / 0.117) are at that level, so they're not significant from one seed.
+  - **Kept:** EMA BN statistics and the last-epoch protocol, so every run is evaluated the same way. Error bars come from 3 seeds.
+  - **Follow-up / alternative:** replace the BN in Reassemble with a batch-independent norm (LayerNorm or GroupNorm over channels). That would still tame DINO's outlier channels, but there would be no running statistics, so evaluation would behave exactly like training. Not done: it would mean re-running the whole table.
   - **Decision:** use β-NLL for the uncertainty model. It's the better of the two σ-learning losses on both AbsRel and NLL, and it has a known reason to help (the β weight). SILog stays as the accuracy baseline. Seed variance comes from the 3-seed ensemble. The μ-warmup run is skipped, because one more single-seed run can't be resolved against this noise.
 - **Alternatives / fixes:** β-NLL (β = 0.5; the detached σ^(2β) weight cancels part of 1/σ²); a μ-first warmup (SILog for epoch 0, then NLL); a detached-mean NLL (SILog trains μ, NLL trains s only).
 - **Follow-up:** "Why detach the β weight?" Otherwise the model could lower the loss by changing s *through the weight*, defeating its purpose.
@@ -95,4 +106,43 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 - **Numbers:** the TB4 sim camera is 320×240 with fx = 221.8 px (HFOV ≈ 71.6° vs NYU's ≈ 63.3°). Upsampled to 640×480, f = 443.5 px, so depth_true ≈ depth_pred × 443.5 / 518.9 = depth_pred × **0.855**. Without it, every obstacle reads about 17% too far away, which is the unsafe direction.
 - **Alternative:** median scaling against sensor depth. That needs ground-truth depth at runtime, so it's only usable for evaluation.
 - **Evidence:** TBD (sim AbsRel with vs without the factor).
-- **Follow-up:** "What else breaks the transfer?" Rendering vs real-image appearance, a different camera height and pitch, and lens distortion (zero in the sim).
+- **Alternative 2:** resize the sim input by ×1.17 (to about 748×561, padded to a multiple of 16) so the apparent focal length matches NYU. Then the image itself carries consistent size cues, rather than correcting depth after the fact. It costs more compute, and the FOV is still wider (about 72° vs 63°).
+- **Follow-up:** "What else breaks the transfer?" Rendering vs real-image appearance, a different camera height and pitch, blur from upsampling 320×240, and lens distortion (zero in the sim).
+
+## 13. Seeds and the deep ensemble (β-NLL, 3 seeds)
+- **Per-seed val results (last epoch):**
+
+  | seed | AbsRel | RMSE | δ1 | val NLL |
+  |---|---|---|---|---|
+  | 0 | 0.114 | 0.417 | 0.897 | −0.21 |
+  | 1 | 0.113 | 0.415 | 0.898 | −0.01 |
+  | 2 | 0.112 | 0.413 | 0.901 | −0.15 |
+  | **mean ± std** | **0.113 ± 0.001** | **0.415 ± 0.002** | **0.899 ± 0.002** | −0.12 ± 0.10 |
+
+  - Depth accuracy is stable across seeds. Val NLL is not: it is dominated by a few confident-but-wrong pixels.
+  - SILog (0.109, one seed) is about 4 seed-std better than β-NLL on AbsRel, so the accuracy cost of learning σ looks real but small. To confirm it, we'd need a second SILog seed.
+- **Ensemble design:** the K heads share one frozen backbone, which runs once per image. The members form a mixture of Gaussians in log-depth: μ = mean μ_k, and σ² = mean σ_k² (aleatoric) + var μ_k (epistemic).
+- **Alternatives:** MC-dropout (one model, cheaper, but often poorly calibrated); separate backbones per member (K× compute, and pointless when the backbone is frozen).
+- **Seed check (Dec 21):** do seeds vary the data order **and** the augmentation, not just the initial weights? Yes.
+  - `torch.manual_seed(cfg.seed)` drives the DataLoader shuffle.
+  - Workers re-seed numpy from the torch base seed (PyTorch ≥ 1.9), so the `np.random` crop and flip differ per seed.
+  - The logs agree: seed 0's epoch-4 spike (0.133) doesn't appear in seed 1 (0.115) or seed 2 (0.123). The shared spike earlier was NLL vs β-NLL at the *same* seed.
+- **Known limitation:** a shared frozen backbone with 3 members underestimates epistemic uncertainty, so T is still fitted on the ensemble σ.
+- **Evidence:** TBD, from `mp1.ensemble` (ensemble vs single-seed metrics; AUSE and coverage from `uncertainty.py`).
+
+## 14. Uncertainty reporting protocol
+- **One checkpoint rule:** fixed schedule, last epoch. Fit T on **val** only, then report **test once**, with:
+  - NLL and coverage at ±1σ/±2σ, before and after T
+  - AUSE, raw and normalised (on AbsRel; AUSE-RMSE secondary)
+  - AUSE and coverage per depth bin
+- **Pooled vs per-image:** uncertainty metrics are pooled over sampled pixels (2,000 per image), while the headline AbsRel is a per-image mean. So curve[0] is close to the headline but not equal. Same eval mask for both.
+- **T changes the size of σ, never its order,** so AUSE is unchanged by T (there's a unit test). Coverage above 0.683 means underconfident (T < 1); below means overconfident (T > 1).
+- **Heavy-tail check:** T² = mean(z²) can be inflated by a few huge z. Report T alongside the coverage after T. If the ±1σ coverage after T is far *above* 0.683 while ±2σ is close, the tails are driving T.
+
+## 15. Sim obstacles: glass risk (decide-by Dec 20, OVERDUE)
+- **Question:** does Gazebo Harmonic's depth camera model glass (transparent surfaces), so the "the network misses glass, σ should flag it" story can be tested?
+- **Status:** not tested yet. Test it first in the Gazebo integration block (Dec 21–24): a transparent box in front of the TB4, then look at `/rgbd_camera/depth_image`.
+- **Expectation (to verify):** gz-sensors' depth camera ray-casts geometry, so it probably reports glass as solid. That gives GT depth there, but the rendered RGB may not look like real glass.
+- **Fallback:** if glass doesn't render believably, switch to thin and dark obstacles (chair legs, black poles, dark low boxes). These are known failure modes of monocular depth too, and the switch gets recorded here.
+
+
