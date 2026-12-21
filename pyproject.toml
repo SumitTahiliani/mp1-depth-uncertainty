@@ -14,6 +14,10 @@ dependencies = [
     "pillow",
     "matplotlib",
     "tqdm",
+    "onnx>=1.24.0",
+    "onnxscript>=0.7.2",
+    "onnxruntime-gpu>=1.32.0",
+    "nvidia-curand>=10.4.5.76",
 ]
 
 [dependency-groups]

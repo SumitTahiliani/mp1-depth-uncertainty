@@ -92,8 +92,14 @@ def main():
     torch.onnx.export(model, (x,), args.onnx, input_names=["image"],
                       output_names=["mu", "var_ale", "var_epi"], opset_version=18, dynamo=True)
     print(f"\nexported {args.onnx}")
+    # ORT's CUDA provider dlopen()s CUDA libs (cuRAND, cuBLAS, cuDNN) itself. They live in the
+    # pip nvidia-* wheels, not on LD_LIBRARY_PATH; preload_dlls() loads them from site-packages.
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls()
     sess = ort.InferenceSession(args.onnx, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
     print("  ORT providers:", sess.get_providers())
+    if "CUDAExecutionProvider" not in sess.get_providers():
+        print("  WARNING: ORT fell back to CPU -- its latency below is NOT a GPU number")
     xn = x.cpu().numpy()
     outs = sess.run(None, {"image": xn})
     ref = [t.float().cpu().numpy() for t in model(x)]

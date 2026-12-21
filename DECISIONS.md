@@ -174,3 +174,44 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 - **Fallback:** if glass doesn't render believably, switch to thin and dark obstacles (chair legs, black poles, dark low boxes). These are known failure modes of monocular depth too, and the switch gets recorded here.
 
 
+
+## 16. Sim metric scale: anchor it with the robot's known camera height (floor geometry)
+- **Problem (Dec 21, `mp1.sim_infer` on Gazebo frames):** with ×0.855 focal normalisation, pred/true is still about **2.8**, flat across the left, centre and right of the image (3.26 uncorrected; focal length explains only the ×1.17 part).
+  - The camera height measured from the ground-truth floor is **0.24 m**, vs about 1–1.5 m for NYU's handheld Kinect.
+  - An oracle rescale (s\* = 0.355, ground truth used for diagnosis only) brings AbsRel from **1.60 to 0.23**. So the predicted **shape is right and only the global scale is wrong**.
+  - σ doesn't cover a scale error this large (σ about ±10% vs a 180% error), because aleatoric σ trained on NYU can't see the domain shift. The pole is still flagged locally: its σ ranks in the 89th percentile at 1 m and the 100th at 3 m.
+- **Fix:** for a level camera, a floor pixel at row v > cy is at Z_floor = fy·h/(v − cy). Take s = the median of Z_floor / Z_pred over floor rows (skipping 20 rows near the horizon and anything beyond 5 m), and use depth = s·Z_pred. The median makes it robust to obstacles on the floor. This uses only the intrinsics and the camera height from TF, no ground truth. (`src/mp1/scale_recovery.py`, hand-coded.)
+- **Alternatives:**
+  - Median scaling against ground truth: evaluation only, a cheat at runtime.
+  - Fine-tuning on sim or low-camera data: the right long-term fix, out of scope.
+  - Training with camera-height augmentation, or a camera-aware model such as Metric3D's canonical camera.
+  - Scale from LiDAR points: would defeat the network-depth-only comparison.
+- **Failure modes:** camera pitch ≠ 0 (correct via TF); ramps or uneven floors; a frame whose bottom half is mostly obstacles (the median breaks above 50% contamination); rows near the horizon.
+- **Evidence (Dec 21, 3-seed ensemble, T = 2.04, `--focal scale floor`):**
+
+  | frame | floor s | oracle s\* | AbsRel scale → floor (oracle) | pred/true after | pole GT → pred after floor | pole σ |
+  |---|---|---|---|---|---|---|
+  | pole 1 m | 0.352 | 0.359 | 1.603 → **0.225** (0.228) | 0.98 (L/C/R 1.00/0.98/0.97) | 1.04 → **1.04 m**, z +0.0 | ±26%, 89th pct |
+  | pole 3 m | 0.340 | 0.352 | 1.655 → **0.234** (0.241) | 0.965 (0.98/0.96/0.95) | 3.04 → **1.53 m**, z +1.5 | ±57%, 100th pct |
+
+  - Floor scale recovers the oracle to within 2–3% (residual s\* after floor = 1.02 / 1.04), using no ground truth. AbsRel matches the oracle.
+  - The scene is fixed, but **the 3 m pole is not**: it's predicted at half its distance. Before the fix it was relatively too close as well (scene 2.84× too far, pole only 1.48×). At 3 m the pole is about 3 px wide at 320×240, below what a 1/4-resolution DPT head resolves, so its depth is a smear. σ marks it as the most uncertain pixel in the frame, and the ±2σ interval (0.6–3.8 m) contains the truth.
+  - The error falls on the safe side (an obstacle reported nearer than it is → a phantom, early stop), but it's a costmap concern: the uncertainty-to-costmap rule should treat high-σ thin structures conservatively, not drop them.
+  - δ1 is still only about 0.6, so a residual sim-to-NYU shape gap remains (texture, the blocky 320×240 render).
+  - **Hidden by the < 5 m validation mask (seen in the figure):** the far walls (ground truth 10–23 m) are predicted at about 2–3 m after the floor fix. The network never outputs more than about 10 m (NYU's range), so after ×0.3 everything distant gets squashed to ≤ 3 m. In a costmap these become **phantom walls at about 3 m**. The floor band nearest the horizon (3–5 m) is also predicted too close with low σ (z ≫ 2 there, overconfident).
+- **Follow-up:** quantify the phantom-wall risk: median prediction where ground truth > 5 m, and the fraction of those pixels predicted < 3 m. The costmap's range cap probably needs to apply to the *prediction* at about 2–2.5 m, not 5 m. Also check that s stays stable frame to frame while driving (if it's noisy, smooth it with an EMA); move the pole to 2 m to find where the thin-object depth breaks down; feed this into the costmap rule (theory chat: Nav2 costmap layers).
+
+## 17. Inference latency and deployment format (Dec 21, RTX 4060 Laptop, batch 1, 640×480)
+- **Numbers** (`mp1.export_latency`: 10 warm-up runs, median of 50, `torch.cuda.synchronize()`):
+
+  | | backbone | 1 head | ensemble K=3 |
+  |---|---|---|---|
+  | PyTorch fp32 | 46.9 ms | 10.0 ms | 78.3 ms (13 Hz) |
+  | **PyTorch bf16 autocast** | **16.7 ms** | **7.2 ms** | **38.2 ms (26 Hz)** |
+  | ONNX Runtime CUDA, fp32 (incl. host↔device copies) | | | 73.5 ms (14 Hz) |
+
+- **Choice:** run the sim node with **PyTorch bf16, the shared-backbone ensemble**. 38 ms fits the 10 Hz camera (a 100 ms budget) with about 60% headroom.
+- **Why the shared backbone:** a single model takes 24 ms, and three full models would take about 72 ms, so the ensemble gives uncertainty for **+60% cost instead of +200%**. The heads aren't free: 7.2 ms each, about 40% of the backbone, because the convolutions run up to 120×160 resolution.
+- **ONNX:** the export works (dynamo, opset 18). ONNX Runtime matches PyTorch to a max |Δμ| of 9.7e-4 (log-depth, ≈ 0.1%) and is slightly faster than PyTorch fp32 even with the copies. It's kept as the portable artifact for TensorRT and Jetson. Gotcha: ORT's CUDA provider silently fell back to the CPU until `nvidia-curand` was installed and `ort.preload_dlls()` called. **Always check `sess.get_providers()`.**
+- **Alternatives:** an fp16 ONNX or a TensorRT engine (likely < 30 ms; not needed at 10 Hz); K = 2 heads (saves about 7 ms, but the ensemble σ gets coarser).
+- **Follow-up:** measure end-to-end node latency in ROS (decode + resize + inference + costmap publish), not only the model.
