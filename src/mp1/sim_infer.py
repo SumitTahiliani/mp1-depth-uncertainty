@@ -18,6 +18,9 @@ length. The TB4 sim camera has fx = 221.8 at 320x240.
          s = median(fy*h/(v-cy) / pred) over floor pixels, h = --cam-height (robot TF /
          URDF, not GT). Fixes the camera-height domain gap; no ground truth used.
          Compare its s with the oracle s* (which DOES use GT): close = the fix works.
+  floorfit  'scale', then the RANGE-DEPENDENT floor fit ln Z = a + b ln Z_pred
+         (mp1.scale_recovery.floor_fit). b > 1 stretches far depths (undoes compression).
+         sigma is multiplied by b too (Var(a + b mu) = b^2 Var(mu)).
 READ CAREFULLY: why depth scales with f. An object of height H at depth Z spans
 f*H/Z pixels. Same pixel size with a smaller f means a SMALLER Z. The network only
 sees pixels, so it reads "small" as "far": Z_pred = Z_true * 518.86 / f_eff.
@@ -43,7 +46,7 @@ import torch.nn.functional as F
 from mp1.data import IMAGENET_MEAN, IMAGENET_STD
 from mp1.ensemble import EnsembleModel
 from mp1.evaluate import amp_dtype
-from mp1.scale_recovery import floor_scale
+from mp1.scale_recovery import floor_fit, floor_scale
 
 NYU_F = 518.8579          # NYU Kinect fx at 640x480
 MAX_DEPTH = 10.0          # training range (plots)
@@ -149,12 +152,53 @@ def analyse(name, rgb, gt, mu, sigma, out_png, title):
                 ratio_left_centre_right=ratio_lcr, obstacle=obst)
 
 
+def marking_diagnostics(gt, mu, sigma, K, cam_h, caps=(1.0, 1.5, 2.0, 2.5), min_h=0.05, max_h=0.5):
+    """Evidence for the costmap rule (DECISIONS #16/#18), using GT ONLY to score.
+    Each pixel's predicted 3D point has height above the floor
+        height = cam_h - Z * (v - cy) / fy          (level camera; v - cy > 0 = below centre)
+    A costmap marks it if  min_h <= height <= max_h  and  Z < cap  (Nav2 min/max_obstacle_height:
+    TB4 is ~0.35 m tall, so points above ~0.5 m can't hit it).  Two ways that goes wrong:
+      far phantom   GT says far (> 5 m, or no return) but pred < cap  -> fake wall at ~cap
+      floor phantom GT says floor (GT height < min_h) but the predicted point floats above
+                    min_h, because pred < GT along the ray:  height = h * (1 - Z_pred/Z_gt),
+                    so with h = 0.24, min_h = 0.05 -> any floor pixel predicted > 21% too
+                    close marks.
+    Also prints the sigma distribution (log units, after T) to pick the sigma threshold."""
+    H, W = gt.shape
+    fy, cy = K[1, 1], K[1, 2]
+    pred = np.exp(mu)
+    v = np.arange(H)[:, None] - cy
+    h_pred = cam_h - pred * v / fy
+    gtf = np.where(np.isfinite(gt), gt, np.inf)
+    h_gt = cam_h - np.where(np.isfinite(gtf), gtf, 0.0) * v / fy
+    far = gtf > 5.0
+    floor = np.isfinite(gtf) & (gtf <= 5.0) & (h_gt < min_h)
+    sig_pct = np.percentile(sigma, [50, 90, 99])
+    print(f"{'':10s} sigma (log, after T) p50/p90/p99 = "
+          + "/".join(f"{s:.2f}" for s in sig_pct)
+          + "   [±% = exp(sigma)-1: " + "/".join(f"{100*(math.exp(s)-1):.0f}%" for s in sig_pct) + "]")
+    out = {}
+    for cap in caps:
+        marks = (h_pred >= min_h) & (h_pred <= max_h) & (pred < cap)
+        real = np.isfinite(gtf) & (gtf < cap) & (h_gt >= min_h) & (h_gt <= max_h)   # true obstacles in range
+        fp_far, fp_floor = marks & far, marks & floor
+        hi = sigma > sig_pct[1]
+        n_ph = fp_far.sum() + fp_floor.sum()
+        print(f"{'':10s} cap {cap:.1f} m: real obstacle px marked {marks[real].mean()*100 if real.any() else float('nan'):5.1f}% | far phantoms "
+              f"{fp_far.sum()/max(far.sum(),1)*100:5.1f}% of far px | floor phantoms "
+              f"{fp_floor.sum()/max(floor.sum(),1)*100:5.1f}% of floor px | phantoms with sigma>p90: "
+              f"{((fp_far | fp_floor) & hi).sum()/max(n_ph,1)*100:4.0f}%")
+        out[cap] = (marks[real].mean() * 100 if real.any() else float("nan"),
+                    fp_far.sum() / max(far.sum(), 1) * 100, fp_floor.sum() / max(floor.sum(), 1) * 100)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--frames", nargs="+", required=True)
     ap.add_argument("--ckpts", nargs="+", required=True)
     ap.add_argument("--temperature", type=float, default=1.0, help="VAL-fitted T for this model")
-    ap.add_argument("--focal", nargs="+", default=["scale"], choices=["none", "scale", "resize", "floor"])
+    ap.add_argument("--focal", nargs="+", default=["scale"], choices=["none", "scale", "resize", "floor", "floorfit"])
     ap.add_argument("--cam-height", type=float, default=0.24,
                     help="camera height above the floor (m), for --focal floor. From the robot's "
                          "TF/URDF; 0.24 m for the TB4 sim (cross-checked against the GT floor)")
@@ -162,20 +206,31 @@ def main():
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model = EnsembleModel(args.ckpts).to(dev).eval()
+    summary = []                                   # one row per (frame, mode), printed at the end
     for fpath in args.frames:
         d = np.load(fpath)
         rgb, gt, fx = d["rgb"], d["depth"].astype(np.float32), float(d["K"][0, 0])
         print(f"{Path(fpath).stem}: camera height from GT floor ≈ "
               f"{camera_height_from_floor(gt, d['K']):.3f} m (NYU handheld Kinect: ~1-1.5 m)")
         for mode in args.focal:
-            mu, va, ve, in_hw, factor = predict(model, rgb, fx, "scale" if mode == "floor" else mode, dev)
+            base = "scale" if mode in ("floor", "floorfit") else mode
+            mu, va, ve, in_hw, factor = predict(model, rgb, fx, base, dev)
+            b_fit, dial = 1.0, ""
             if mode == "floor":
                 # global scale in log space = a shift of mu; sigma (log units) is unchanged
                 s_floor, n_floor = floor_scale(np.exp(mu), d["K"], args.cam_height)
                 mu = mu + math.log(s_floor)
                 factor *= s_floor
+                dial = f"s={s_floor:.3f}"
                 print(f"{'':10s} floor  s={s_floor:.3f} from {n_floor} floor pixels (h={args.cam_height} m)")
-            sigma = args.temperature * np.sqrt(va + ve)
+            if mode == "floorfit":
+                a_fit, b_fit, n_fit = floor_fit(np.exp(mu), d["K"], args.cam_height)
+                mu = a_fit + b_fit * mu
+                dial = f"b={b_fit:.2f}"
+                print(f"{'':10s} floorfit a={a_fit:.3f} b={b_fit:.3f} (e^a={math.exp(a_fit):.3f}) "
+                      f"from {n_fit} floor pixels; 1 m / 3 m / 10 m pred -> "
+                      + " / ".join(f"{math.exp(a_fit + b_fit * math.log(z)):.2f}" for z in (1, 3, 10)) + " m")
+            sigma = b_fit * args.temperature * np.sqrt(va + ve)
             name = Path(fpath).stem
             out_png = Path(fpath).with_name(f"{name}_{mode}.png")
             res = analyse(name, rgb, gt, mu, sigma, out_png,
@@ -190,6 +245,19 @@ def main():
                   f"pred {o['pred']:.2f} m sigma ±{o['sigma_pct']:.0f}% z {o['z']:+.1f} "
                   f"(sigma pct-ile {o['sigma_percentile']:.0f}) -> {out_png}")
             print(f"{'':10s} {mode:6s} oracle scale s*={s_star:.3f} -> AbsRel after s* {absrel_star:.3f}")
+            m = {}
+            if mode in ("floor", "floorfit"):
+                m = marking_diagnostics(gt, mu, sigma, d["K"], args.cam_height)
+            summary.append((name, mode, dial, res["abs_rel"], o["gt"], o["pred"], m))
+
+    # compact table: what to read first when there are many frames
+    def fmt(m, cap):
+        return " / ".join(f"{v:4.0f}" for v in m[cap]) if cap in m else "      -       "
+    print("\nSUMMARY   marks @cap = real obstacle px marked / far phantoms / floor phantoms (%)")
+    print(f"{'frame':14s} {'mode':8s} {'dial':8s} {'AbsRel':>6s}  {'centre gt->pred':>16s}   "
+          f"{'@1.5 m':>16s}   {'@2.0 m':>16s}")
+    for name, mode, dial, ar, g, pr, m in summary:
+        print(f"{name:14s} {mode:8s} {dial:8s} {ar:6.3f}  {g:6.2f} -> {pr:5.2f} m   {fmt(m, 1.5):>16s}   {fmt(m, 2.0):>16s}")
 
 
 if __name__ == "__main__":

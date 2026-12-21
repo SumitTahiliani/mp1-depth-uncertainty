@@ -72,3 +72,53 @@ def floor_scale(pred: np.ndarray, K: np.ndarray, cam_height: float,
               & np.isfinite(pred) & (pred > 0)
     s = np.median(Zf[use] / pred[use])                            # median: obstacles are outliers
     return float(s), int(use.sum())
+
+
+def floor_fit(pred: np.ndarray, K: np.ndarray, cam_height: float, row_margin: int = 20,
+              max_floor_depth: float = 5.0, k_mad: float = 3.0, n_iter: int = 2
+              ) -> tuple[float, float, int]:
+    """RANGE-DEPENDENT scale: fit  ln Z_floor = a + b * ln Z_pred  on floor pixels.
+    Returns (a, b, n_kept).  Apply as  mu_metric = a + b * mu  (mu = ln Z_pred).
+        b = 1  -> plain global scale, s = e^a (same as floor_scale).
+        b > 1  -> STRETCH: far predictions pushed further out (undoes depth compression).
+    Why log-linear: the network's error looks multiplicative AND grows with range
+    (near ok, far squashed), i.e. Z_true ≈ e^a * Z_pred^b, a straight line in log-log.
+
+    Steps:
+      1. Same pixel mask as floor_scale (rows v > cy + row_margin, Zf < max, pred valid).
+      2. x = ln pred[use],  y = ln Zf[use]
+      3. robust line fit, n_iter times:
+           b, a = np.polyfit(x[keep], y[keep], 1)          # note the order: slope first
+           r = y - (a + b * x)                              # residuals of ALL used pixels
+           keep = |r - median(r[keep])| <= k_mad * MAD      # MAD = median |r - median(r[keep])|
+         (start with keep = all True; guard MAD = 0 with max(MAD, 1e-9))
+         -> pole/box pixels on the floor rows have big residuals and get dropped,
+            like the median did for floor_scale.
+      4. final polyfit on keep; return float(a), float(b), int(keep.sum())
+    Checkpoint: pred built so that ln pred = (ln Zf + 1.0) / 1.3  -> a = -1.0, b = 1.3.
+      Hand check: true floor at 1 m -> ln pred = 1/1.3 = 0.769 -> pred = 2.16 m;
+                  back: a + b * 0.769 = -1.0 + 1.0 = 0 -> 1 m.
+    Failure mode (the big one): the line is fitted on floor depths 0.45-2.7 m only, and
+    then EXTRAPOLATED to walls at 5-20 m. If the network compresses walls differently
+    from floor, the fit won't transfer. That's what sim_infer's GT check measures.
+    """
+    # [Written by Claude at Sumit's request, Dec 22 -- re-type from blank before the gate]
+    H, W = pred.shape
+    cy = K[1, 2]
+    Zf = floor_depth(K, cam_height, H, W)                         # the ruler: known floor depth
+    v = np.arange(H, dtype=np.float64)[:, None]
+    with np.errstate(invalid="ignore"):
+        use = (v > cy + row_margin) & (Zf < max_floor_depth) \
+              & np.isfinite(pred) & (pred > 0)
+    x = np.log(pred[use])                                          # what the network said (log m)
+    y = np.log(Zf[use])                                            # what the floor says   (log m)
+
+    keep = np.ones_like(x, dtype=bool)
+    for _ in range(n_iter):
+        b, a = np.polyfit(x[keep], y[keep], 1)                     # straight line y = a + b x
+        r = y - (a + b * x)                                        # how far each pixel is off the line
+        med = np.median(r[keep])
+        mad = np.median(np.abs(r[keep] - med))                     # robust "typical spread"
+        keep = np.abs(r - med) <= k_mad * max(mad, 1e-9)           # drop the pole / boxes
+    b, a = np.polyfit(x[keep], y[keep], 1)
+    return float(a), float(b), int(keep.sum())

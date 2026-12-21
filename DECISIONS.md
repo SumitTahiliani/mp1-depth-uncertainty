@@ -199,7 +199,23 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
   - The error falls on the safe side (an obstacle reported nearer than it is → a phantom, early stop), but it's a costmap concern: the uncertainty-to-costmap rule should treat high-σ thin structures conservatively, not drop them.
   - δ1 is still only about 0.6, so a residual sim-to-NYU shape gap remains (texture, the blocky 320×240 render).
   - **Hidden by the < 5 m validation mask (seen in the figure):** the far walls (ground truth 10–23 m) are predicted at about 2–3 m after the floor fix. The network never outputs more than about 10 m (NYU's range), so after ×0.3 everything distant gets squashed to ≤ 3 m. In a costmap these become **phantom walls at about 3 m**. The floor band nearest the horizon (3–5 m) is also predicted too close with low σ (z ≫ 2 there, overconfident).
-- **Follow-up:** quantify the phantom-wall risk: median prediction where ground truth > 5 m, and the fraction of those pixels predicted < 3 m. The costmap's range cap probably needs to apply to the *prediction* at about 2–2.5 m, not 5 m. Also check that s stays stable frame to frame while driving (if it's noisy, smooth it with an EMA); move the pole to 2 m to find where the thin-object depth breaks down; feed this into the costmap rule (theory chat: Nav2 costmap layers).
+- **Costmap marking check (Dec 22, `marking_diagnostics`; height band 0.05–0.5 m; GT used only for scoring):** with the global scale, no range cap works. At 1.0 m there are no far phantoms, but 10–12% floor phantoms and the 1 m pole is just out of range. At 1.5 m, 84% of real obstacle pixels are marked, but 13–18% far phantoms and 31–33% floor phantoms. σ doesn't flag the phantoms (12–14% have σ > p90, vs 10% by chance).
+- **Range-dependent fit `floor_fit` (ln Z_floor = a + b·ln Z_pred, robust; `--focal floorfit`):** b = **2.13 / 2.14** and e^a = 0.146 / 0.136, stable across both frames, so the network compresses log-depth about 2×.
+
+  | | floor (global s) | floorfit (a, b) |
+  |---|---|---|
+  | scene AbsRel (1 m / 3 m frame) | 0.225 / 0.234 | **0.150 / 0.121** |
+  | δ1 | 0.61 / 0.59 | **0.76 / 0.80** |
+  | far phantoms @ 1.5 m / 2.0 m cap | 13–18% / 31–33% | **0% / 2%** |
+  | floor phantoms @ 1.5 m | 31–33% | 10–12% |
+  | 1 m pole (GT 1.04) | **1.04 m** | 1.45 m (too far: the unsafe direction) |
+  | 3 m pole (GT 3.04) | 1.53 m | **3.42 m** |
+  | real obstacle px marked @ 1.5 m (1 m frame) | **84%** | 17% |
+  | σ p50 (×b) | ±23% | ±55% |
+
+  0.64 m pole frame (Dec 22): b = 2.20 (b is stable at 2.13–2.20 over 3 frames, all the same scene and heading). Pole 0.64 → **0.89 m (floor)** / 1.09 m (floorfit): too far in BOTH. Across 0.64 / 1.04 / 3.04 m the 1-dial pole reads 0.89 / 1.04 / 1.53. The pole's own depth is compressed even more than the floor's (log span 0.55 vs 1.56 true), so a thin object's depth is weak regardless of the mapping. At a 1.5 m cap the pole is still marked (80% of its pixels), but about 25 cm too far.
+  The stretch fixes far range but amplifies every near error by b ≈ 2 (and σ with it). Neither mapping alone works for the costmap. Rule decision pending (Sumit): e.g. position from the global scale, with floorfit as a far-phantom veto.
+- **Follow-up:** only 2 frames from one scene: capture more varied frames before freezing the rule. Quantify the phantom-wall risk: median prediction where ground truth > 5 m, and the fraction of those pixels predicted < 3 m. The costmap's range cap probably needs to apply to the *prediction* at about 2–2.5 m, not 5 m. Also check that s stays stable frame to frame while driving (if it's noisy, smooth it with an EMA); move the pole to 2 m to find where the thin-object depth breaks down; feed this into the costmap rule (theory chat: Nav2 costmap layers).
 
 ## 17. Inference latency and deployment format (Dec 21, RTX 4060 Laptop, batch 1, 640×480)
 - **Numbers** (`mp1.export_latency`: 10 warm-up runs, median of 50, `torch.cuda.synchronize()`):
@@ -215,3 +231,33 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 - **ONNX:** the export works (dynamo, opset 18). ONNX Runtime matches PyTorch to a max |Δμ| of 9.7e-4 (log-depth, ≈ 0.1%) and is slightly faster than PyTorch fp32 even with the copies. It's kept as the portable artifact for TensorRT and Jetson. Gotcha: ORT's CUDA provider silently fell back to the CPU until `nvidia-curand` was installed and `ort.preload_dlls()` called. **Always check `sess.get_providers()`.**
 - **Alternatives:** an fp16 ONNX or a TensorRT engine (likely < 30 ms; not needed at 10 Hz); K = 2 heads (saves about 7 ms, but the ensemble σ gets coarser).
 - **Follow-up:** measure end-to-end node latency in ROS (decode + resize + inference + costmap publish), not only the model.
+
+## 18. Uncertainty → costmap rule v1 (Dec 22), frozen on 3 sim frames; closed-loop check below
+- **Rule** (`src/mp1/costmap_rule.py`, wired up by `sim/depth_costmap_node.py`). Each frame gives two clouds:
+  - **MARK** (Nav2 source: marking only): pixels with height 0.10–0.5 m (from the 1-dial depth), z_near < 1.5 m, and the **2-dial depth < 2.0 m (veto)**, placed at the **near edge z_near·e^(−σ)**.
+  - **CLEAR** (Nav2 source: clearing only): pixels with σ < 0.37 (≈ p90), z_near < 1.5 m, floor included.
+- **Why:** each piece answers a measured failure (DECISIONS #16).
+  - The veto: far phantoms 13–34% → ~2%.
+  - The 10 cm floor: halves the floating-floor phantoms (a floor pixel must be >42% too close to mark, not >21%).
+  - The near edge: the 0.64 m pole read 0.89 → ~0.71 m.
+  - Mark-only for uncertain pixels: an unsure pixel can't erase a real obstacle (option D).
+  - Option A (drop high σ) rejected: the 3 m pole is the most uncertain pixel. B applied to everything rejected: it floats floor points; here it only touches points already classed as obstacles.
+- **Baseline "plain":** z_near (the same calibration), one source that marks and clears, Nav2 height band 0.05–0.5 m, 1.5 m range. No σ, no veto.
+- **Setup:** the LiDAR is removed from both costmaps and from the collision monitor (`sim/make_nav2_params.py`), so obstacles come only from the network. AMCL still uses /scan for localisation.
+- **Alternatives:** C (uncertain → unknown cost) needs Nav2 unknown-space tuning; per-object fusion over time (tracking) is the right v2.
+- **Known limits:** tuned on 3 frames of one scene; misses obstacles < 10 cm; the 3 m pole is marked only within ~1.5 m.
+- **Closed-loop evidence:** TBD. Robot at spawn → goal 4 m straight ahead, pole 2 m ahead (world −6, 0); goal set relative to the start pose because map ≠ Gazebo world frame. Columns: `run_trial.py` result, time, minimum clearance.
+
+  | mode | result | time | min clearance |
+  |---|---|---|---|
+  | plain | **stuck**, fenced in like the rule (no TRIAL line recorded) | — | — |
+  | rule | **TIMEOUT (stuck)**, 11 recoveries | 120 s, path 2.81 m | +1.49 m (never reached the pole) |
+
+  - **Why the rule got stuck (RViz local costmap):** the robot **fenced itself in**. A horseshoe of lethal cells formed around it within about 1 m.
+    - MARK points are mark-only and are placed at the near edge (pulled closer).
+    - Every recovery spin adds new floor and wall phantoms in a new direction.
+    - The CLEAR rays run from the camera (0.24 m) down to the floor, so they never pass through phantom voxels above about 0.24 m. Those marks persist.
+  - The first attempt also ran the controller at 6.5 Hz instead of 20 Hz, because the full-resolution clouds starved the CPU. Fixed with a pixel stride of 4. The rule got stuck again afterwards, so CPU wasn't the cause.
+  - **Plain got stuck the same way.** So the blocker is the phantom rate of the domain-shifted depth itself, not only the rule's mark-only asymmetry. Network-only navigation isn't viable with this model on a 0.24 m camera.
+  - **Lesson:** "uncertain points may only mark" is safe against missed obstacles, but with a domain-shifted network the phantoms accumulate and nothing clears them. The asymmetry needs a decay, i.e. `observation_persistence` > 0 or a short-memory obstacle layer, and fewer phantoms to begin with.
+  - **v2 fix path:** fine-tune on low-camera (sim) data so phantoms drop at the source; time-decayed marking; fuse with the LiDAR, so the network adds thin and overhanging obstacles the 2D scan misses instead of being the only sensor.
