@@ -151,11 +151,26 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
 - **Pooled vs per-image:** uncertainty metrics are pooled over sampled pixels (2,000 per image), while the headline AbsRel is a per-image mean. So curve[0] is close to the headline but not equal. Same eval mask for both.
 - **T changes the size of σ, never its order,** so AUSE is unchanged by T (there's a unit test). Coverage above 0.683 means underconfident (T < 1); below means overconfident (T > 1).
 - **Heavy-tail check:** T² = mean(z²) can be inflated by a few huge z. Report T alongside the coverage after T. If the ±1σ coverage after T is far *above* 0.683 while ±2σ is close, the tails are driving T.
+- **TEST result (Dec 21; 654 Eigen frames, pooled 2,000 px per image; val T reused, nothing refit):**
 
-## 15. Sim obstacles: glass risk (decide-by Dec 20, OVERDUE)
+  | test | AbsRel (pooled) | NLL before → after | AUSE | AUSE norm | AURG | T (from val) | cov ±1σ before → after | cov ±2σ before → after |
+  |---|---|---|---|---|---|---|---|---|
+  | single | 0.1085 | −0.29 → −1.54 | 0.0399 | 0.368 | 0.0264 | 2.30 | 0.375 → 0.723 | 0.661 → 0.955 |
+  | 3-ensemble | **0.1051** | −0.79 → **−1.58** | **0.0375** | 0.357 | 0.0269 | 2.04 | 0.421 → 0.728 | 0.720 → 0.958 |
+
+  - **Calibration transfers from val to test:** ±2σ is 0.955 / 0.958 vs the 0.954 target. ±1σ is over-covered by about 0.04, the same heavy-tail signature as on val.
+  - The ensemble is better on AbsRel (−3%), AUSE (−6%) and NLL. Its ranking gain still doesn't come from epistemic σ: aleatoric-only AUSE is 0.0376 vs 0.0375 with total σ.
+  - 0–2 m after T: coverage 0.69 / 0.70, so the collision range is calibrated.
+
+## 15. Sim obstacles: glass test (decided Dec 21) → thin/dark obstacles headline, glass as a limitation test
 - **Question:** does Gazebo Harmonic's depth camera model glass (transparent surfaces), so the "the network misses glass, σ should flag it" story can be tested?
-- **Status:** not tested yet. Test it first in the Gazebo integration block (Dec 21–24): a transparent box in front of the TB4, then look at `/rgbd_camera/depth_image`.
-- **Expectation (to verify):** gz-sensors' depth camera ray-casts geometry, so it probably reports glass as solid. That gives GT depth there, but the rendered RGB may not look like real glass.
+- **Result (Dec 21):** a 1×1 m pane (85% transparent) was spawned 1 m in front of the TB4. The sim depth camera's centre patch went from 23.02 m (far wall) to **1.051 m**: Gazebo's depth camera treats glass as **solid**. The LiDAR costmap also marks it (visible in RViz). In the GUI the pane is almost invisible.
+- **What this means:**
+  - We get ground truth for the glass, and the RGB is close to "see-through" glass, so a monocular network should miss it. That's the realistic failure we wanted.
+  - **But the LiDAR also sees it in the sim** (a real LiDAR often wouldn't). So the with-vs-without comparison runs must build the obstacle layer from **network depth only, with LiDAR removed from the costmap**. Otherwise the LiDAR avoids everything and the comparison measures nothing.
+  - **Honest expectation:** nearly invisible glass gives the network no visual cue, so σ may *not* flag it. Ensembles and σ catch ambiguous appearance, not invisible objects. Glass is therefore reported as a known limitation test, not the headline.
+- **Decision:** the headline obstacles are **thin and dark** (`sim/models/dark_pole.sdf`), plus glass as a secondary limitation test. Both have sim ground-truth depth.
+- **Also noted:** the depot's far walls are about 23 m away, beyond the model's 10 m training range. The costmap node must cap the range (for example 5 m) and treat anything beyond it as unknown, not free.
 - **Fallback:** if glass doesn't render believably, switch to thin and dark obstacles (chair legs, black poles, dark low boxes). These are known failure modes of monocular depth too, and the switch gets recorded here.
 
 
