@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<!-- Thin matte-black pole (2 cm radius, 1 m tall): the fallback obstacle if glass
+     doesn't render believably. Thin + dark = a known monocular-depth failure mode. -->
+<sdf version="1.9">
+  <model name="dark_pole">
+    <static>true</static>
+    <link name="link">
+      <pose>0 0 0.5 0 0 0</pose>
+      <collision name="collision">
+        <geometry><cylinder><radius>0.02</radius><length>1.0</length></cylinder></geometry>
+      </collision>
+      <visual name="visual">
+        <geometry><cylinder><radius>0.02</radius><length>1.0</length></cylinder></geometry>
+        <material>
+          <ambient>0.02 0.02 0.02 1</ambient>
+          <diffuse>0.02 0.02 0.02 1</diffuse>
+          <specular>0.05 0.05 0.05 1</specular>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>

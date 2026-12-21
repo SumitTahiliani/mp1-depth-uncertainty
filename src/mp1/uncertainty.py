@@ -40,9 +40,23 @@ def sparsification_curve(err: np.ndarray, sigma: np.ndarray,
     Hint (speed, 1.2M px): a loop over the 100 fracs is fine; np.mean(e[k:]) each
     time is ~0.2 s total. A reversed cumsum is faster but optional.
     """
-    # TODO
-    raise NotImplementedError
+    order = np.flip(np.argsort(sigma))
+    e = err[order]
 
+    N = len(e)
+    curve = []
+
+    if mode == "rmse":
+        e = e**2
+    for f in fracs: 
+        k = int(np.floor(f * N))
+        curve.append(e[k:].mean())
+    if mode == "rmse":
+        curve = np.sqrt(curve)
+    curve = np.array(curve)
+    if normalize:
+        curve = curve / curve[0]
+    return curve
 
 def ause(model_curve: np.ndarray, oracle_curve: np.ndarray,
          fracs: np.ndarray = FRACTIONS) -> float:
@@ -50,16 +64,21 @@ def ause(model_curve: np.ndarray, oracle_curve: np.ndarray,
     Trapezoid rule on (model_curve - oracle_curve): np.trapezoid(y, x).
     0 = perfect ranking. Returns a Python float.
     Checkpoint: curves [2.5,3,3.5,4] vs [2.5,2,1.5,1] at [0,.25,.5,.75] -> 1.125"""
-    # TODO
-    raise NotImplementedError
+    diff = model_curve - oracle_curve
 
+    area = float(np.trapezoid(diff, fracs))
+
+    return area
+    
 
 def coverage(r: np.ndarray, sigma: np.ndarray, k: float) -> float:
     """Observed fraction of pixels with |r| <= k * sigma. Returns a Python float.
     Read it: coverage ABOVE 0.683 at k=1 -> sigma too big -> UNDER-confident -> T < 1.
              coverage BELOW 0.683        -> sigma too small -> OVER-confident -> T > 1."""
-    # TODO
-    raise NotImplementedError
+    cover = np.abs(r) <= k * sigma
+    output = float(np.mean(cover))
+
+    return output
 
 
 def fit_temperature(r: np.ndarray, sigma: np.ndarray) -> float:
@@ -67,8 +86,12 @@ def fit_temperature(r: np.ndarray, sigma: np.ndarray) -> float:
     Compute in float64 (1.2M squared ratios in float32 lose precision).
     Fit on VAL only. Returns a Python float.
     Pooled over pixels (not per image) -- one T for the whole model."""
-    # TODO
-    raise NotImplementedError
+    (np.asarray(r, dtype=np.float64))
+    (np.asarray(sigma, dtype=np.float64))
+
+    temperature = np.sqrt((np.mean((r/sigma)**2)))
+
+    return float(temperature)
 
 
 def ensemble_combine(mus: np.ndarray, sigmas: np.ndarray
@@ -83,5 +106,11 @@ def ensemble_combine(mus: np.ndarray, sigmas: np.ndarray
     Checkpoint: mus [[1,2],[3,2]], sigmas [[1,1],[1,3]]
                 -> mu* [2,2], ale [1,5], epi [1,0], total [2,5]
     (mp1/ensemble.py does the same in torch; your version is the checked reference.)"""
-    # TODO
-    raise NotImplementedError
+    # [Written by Claude at Sumit's request, Dec 21 -- re-type from blank before the gate]
+    mus = np.asarray(mus, dtype=np.float64)          # (M, N)
+    sigmas = np.asarray(sigmas, dtype=np.float64)    # (M, N)
+    mu_star = mus.mean(axis=0)                       # (N,)  average prediction
+    var_ale = (sigmas ** 2).mean(axis=0)             # (N,)  avg noise each member expects
+    var_epi = ((mus - mu_star) ** 2).mean(axis=0)    # (N,)  member disagreement; /M not /(M-1)
+    var_star = var_ale + var_epi                     # law of total variance
+    return mu_star, var_star, var_ale, var_epi

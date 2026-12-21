@@ -128,7 +128,20 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
   - Workers re-seed numpy from the torch base seed (PyTorch ≥ 1.9), so the `np.random` crop and flip differ per seed.
   - The logs agree: seed 0's epoch-4 spike (0.133) doesn't appear in seed 1 (0.115) or seed 2 (0.123). The shared spike earlier was NLL vs β-NLL at the *same* seed.
 - **Known limitation:** a shared frozen backbone with 3 members underestimates epistemic uncertainty, so T is still fitted on the ensemble σ.
-- **Evidence:** TBD, from `mp1.ensemble` (ensemble vs single-seed metrics; AUSE and coverage from `uncertainty.py`).
+- **Evidence (val, Dec 21; pooled over 1.2M sampled pixels; T fitted on val):**
+
+  | val | AbsRel | NLL | AUSE (AbsRel) | AUSE norm | AURG | T | cov ±1σ before → after | cov ±2σ before → after |
+  |---|---|---|---|---|---|---|---|---|
+  | single (s0) | 0.1135 | −0.21 → −1.53 | 0.0409 | 0.361 | 0.0301 | 2.30 | 0.374 → 0.719 | 0.656 → 0.949 |
+  | 3-ensemble | **0.110** | −0.69 → **−1.56** | **0.0394** | 0.359 | 0.0292 | **2.04** | 0.414 → 0.719 | 0.710 → 0.949 |
+
+  - **Accuracy:** the ensemble gains about 0.004 AbsRel, close to SILog's 0.109.
+  - **Size of σ:** the ensemble needs a smaller T (2.04 vs 2.30), so it is less overconfident. After T, the NLL gap shrinks to 0.03. Most of the ensemble's raw NLL gain was σ *size*, not ranking.
+  - **Ranking:** the σ ranking recovers about 43% of the random-to-oracle gap (AURG / (AURG + AUSE) = 0.030 / 0.070).
+  - **Epistemic uncertainty adds no ranking value:** AUSE with aleatoric σ alone is 0.0393 vs 0.0394 with total σ. The median σ_epi / σ_ale is 0.39, so epistemic is only about 13% of the variance. That's expected with a shared frozen backbone.
+  - **Heavy tails:** 3.7% (single) and 2.2% (ensemble) of pixels have |z| > 5, where a Gaussian predicts about 0.00006%. After T, ±2σ coverage is right (0.949 vs 0.954) but ±1σ is too high (0.719 vs 0.683). The residuals are heavier-tailed than Gaussian, and the tails inflate T, so the centre ends up slightly *under*confident. Fix options, not done: a Laplace likelihood, or fitting T to the ±1σ coverage.
+  - **Per depth bin after T:** 0–2 m has the worst error (AbsRel 0.154–0.159) *and* the largest σ, and its coverage is right (0.67). 6–10 m is too wide (coverage 0.80). One global T can't fix how calibration varies with depth. The near range, which matters for collisions, is the well-calibrated one.
+  - `check_combine_max_abs_diff` = 0.0000: Sumit's numpy `ensemble_combine` matches the torch ensemble.
 
 ## 14. Uncertainty reporting protocol
 - **One checkpoint rule:** fixed schedule, last epoch. Fit T on **val** only, then report **test once**, with:
