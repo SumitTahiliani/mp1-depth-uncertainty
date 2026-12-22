@@ -4,8 +4,12 @@ A frozen **DINOv3 ViT-B/16** with a small trained **DPT-style head** predicts pe
 
 **Results in one paragraph:**
 - On NYUv2 test the ensemble reaches **AbsRel 0.105**, and its **±2σ intervals cover 95.8%** of errors (target 95.4%), using a temperature fitted only on validation. It runs at **38 ms/frame (26 Hz)** in bf16 on a laptop RTX 4060.
-- On the robot, the camera sits **0.24 m** above the floor instead of NYU's ~1.2 m, and depth came out **2.8× too far**. Recovering metric scale from floor geometry (known camera height, no ground truth) took sim **AbsRel from 1.60 to 0.23**, within 3% of a ground-truth oracle.
-- Navigation on network depth alone **still failed**. Depth compression on far surfaces leaves phantom obstacles, the uncertainty estimate can't see them (it was learned on NYU), and the robot fences itself in. Every step is measured and explained below; see [DECISIONS.md](DECISIONS.md) for all 18 design decisions with evidence.
+- On the robot, the camera sits **0.24 m** above the floor instead of NYU's ~1.2 m, and depth came out **2.8× too far**. Floor geometry recovered the scale (sim AbsRel 1.60 → 0.23), but phantom obstacles remained, and network-only navigation got stuck.
+- **Fine-tuning only the head on 1,350 teleport-collected sim frames** (with NYU replay) gave these results on a **held-out world**:
+  - AbsRel **0.446 → 0.261**
+  - phantom obstacles **26–30% → 1–2%**
+  - the robot **navigates past the obstacles** using network depth alone (LiDAR removed from the costmap)
+- See [DECISIONS.md](DECISIONS.md) for every design decision with evidence.
 
 ## Model
 | piece | choice |
@@ -72,24 +76,29 @@ Frames were captured from the TB4's RGB-D camera, with a thin dark pole at 0.64,
 - **Thin objects are compressed hardest.** The pole reads 0.89 / 1.04 / 1.53 m for true 0.64 / 1.04 / 3.04 m, but σ marks it as the most uncertain pixel in the frame.
 - **σ does *not* flag phantoms** from the domain shift (12–14% of phantoms have σ above p90, vs 10% by chance). It learned NYU's noise, not "I'm on a different robot".
 
+## Sim fine-tune: closing the viewpoint gap (DECISIONS #19)
+- **Data:** `sim/collect_dataset.py` teleports the TB4 to random level poses (no driving): 1,500 frames from the **depot** world for training, 200 from the **warehouse** world as a held-out test.
+- **Training:** `mp1.finetune_sim` trains each of the 3 heads from its NYU checkpoint (backbone frozen, β-NLL, 4 epochs). Each step mixes one sim batch with one NYU replay batch, against catastrophic forgetting.
+
+| warehouse (never seen) | AbsRel | δ1 | floor scale s | far phantoms | floor phantoms |
+|---|---|---|---|---|---|
+| NYU heads + focal + floor scale | 0.446 | 0.35 | 0.46 | 26.2% | 29.8% |
+| **sim-fine-tuned heads, raw** | **0.261** | **0.60** | **0.95** | **1.3%** | **1.9%** |
+
+- **Depot val:** 0.085 AbsRel, and σ is calibrated with T = 1.22 (±1σ / ±2σ = 0.681 / 0.954).
+- **Generalisation gap:** depot 0.09 vs warehouse 0.26, and the warehouse needs T ≈ 3. One building is not enough variety.
+
 ## Closed loop (Nav2, LiDAR removed from all costmaps)
-- **Rule** (`src/mp1/costmap_rule.py`):
-  - MARK points: height 10–50 cm, within 1.5 m, vetoed if the 2-parameter depth says > 2 m, placed at the near edge z·e^(−σ), mark-only.
-  - CLEAR points: σ below p90, clear-only.
-- **Baseline:** the same depth, one source that marks and clears, no σ.
 
-| mode | goal 4 m ahead, pole 2 m ahead |
-|---|---|
-| plain | stuck: phantom obstacles surround the robot |
-| uncertainty rule | stuck (120 s timeout, 11 recoveries): phantom marks accumulate around the robot and never clear |
+| depth source | costmap | result |
+|---|---|---|
+| NYU heads + geometry fixes | plain (mark + clear) | stuck: phantoms surround the robot |
+| NYU heads + geometry fixes | uncertainty rule v0 (mark-only for uncertain) | stuck: phantoms accumulate |
+| **sim-fine-tuned heads** | plain | **reached the goal** (4 m in 8.6 s), also with randomly dropped obstacles |
+| sim-fine-tuned heads | uncertainty-aware rule (near edge + mark-only) | **TODO**: the with-vs-without-uncertainty comparison |
 
-**Why, and what would fix it:**
-- At 6–17% floor phantoms per frame, any network-only costmap fills up.
-- Making uncertain points mark-only, which is the safe choice against missed obstacles, also makes phantoms permanent.
-- The real fix is upstream:
-  1. Fine-tune on low-viewpoint or sim data, so phantoms drop at the source.
-  2. Time-decayed marking.
-  3. Use the network to **add** what a 2D LiDAR misses (thin, overhanging and low obstacles) instead of being the only sensor.
+- **Remaining risk:** only 36–54% of real obstacle pixels get marked at a 1.5 m cap. Obstacles near the cap read too far.
+- **Planned rule:** place uncertain obstacles at the near edge z·e^(−σ), and never let them clear.
 
 ## Reproduce
 ```bash
@@ -114,7 +123,7 @@ uv run python -m mp1.export_latency --ckpts checkpoints/bnll_s{0,1,2}.ckpt --onn
 `sim/`: ROS 2 nodes, Nav2 params, obstacle models. `tests/`: unit tests with hand-checkable numbers.
 
 ## Not done / next
-- Sim fine-tuning to close the viewpoint gap; a camera-height-aware model (e.g. a canonical-camera approach)
+- Uncertainty-aware costmap rule + with-vs-without table; more sim worlds for the generalisation gap
 - Camera + LiDAR fusion costmap; time-decayed marking
 - DINOv2 vs DINOv3 ablation; ClearGrasp (transparent objects) zero-shot
 - Laplace likelihood or coverage-matched T for the heavy tails
