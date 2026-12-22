@@ -53,7 +53,7 @@ class DepthCostmap(Node):
         super().__init__("mp1_depth_costmap")
         self.args, self.K = args, None
         self.dev = "cuda" if torch.cuda.is_available() else "cpu"
-        self.model = EnsembleModel(CKPTS).to(self.dev).eval()
+        self.model = EnsembleModel(args.ckpts).to(self.dev).eval()
         self.cfg = RuleConfig(cap=args.cap, stride=args.stride)
         names = ["points_mark", "points_clear"] if args.mode == "rule" else ["points_plain"]
         self.pubs = {n: self.create_publisher(PointCloud2, f"/mp1/{n}", 1) for n in names}
@@ -73,17 +73,22 @@ class DepthCostmap(Node):
         rgb = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.width, 3)
         if msg.encoding == "bgr8":
             rgb = rgb[..., ::-1]
-        mu, va, ve, _, _ = predict(self.model, np.ascontiguousarray(rgb), self.K[0, 0], "scale", self.dev)
+        raw = self.args.depth_mode == "raw"                     # sim-fine-tuned heads: no fixes
+        mu, va, ve, _, _ = predict(self.model, np.ascontiguousarray(rgb), self.K[0, 0],
+                                   "none" if raw else "scale", self.dev)
         sigma = self.args.temperature * np.sqrt(va + ve)
         pred = np.exp(mu)
-        s, _ = floor_scale(pred, self.K, self.args.cam_height)
-        z_near = s * pred
+        s, _ = floor_scale(pred, self.K, self.args.cam_height)   # raw: logged only (sanity ~1)
+        z_near = pred if raw else s * pred
         header = msg.header
         if not header.frame_id:
             header.frame_id = self.args.frame
         if self.args.mode == "rule":
-            a, b, _ = floor_fit(pred, self.K, self.args.cam_height)
-            z_far = np.exp(a + b * mu)
+            if raw:
+                z_far, b = z_near, 1.0                          # no compression left to veto
+            else:
+                a, b, _ = floor_fit(pred, self.K, self.args.cam_height)
+                z_far = np.exp(a + b * mu)
             mark, clear = split_clouds(z_near, z_far, sigma, self.K, self.args.cam_height, self.cfg)
             self.pubs["points_mark"].publish(to_cloud(mark, header))
             self.pubs["points_clear"].publish(to_cloud(clear, header))
@@ -102,6 +107,9 @@ class DepthCostmap(Node):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["rule", "plain"], default="rule")
+    ap.add_argument("--ckpts", nargs="+", default=CKPTS)
+    ap.add_argument("--depth-mode", choices=["floor", "raw"], default="floor",
+                    help="floor: NYU heads + x0.855 + floor scale/fit; raw: sim-fine-tuned heads")
     ap.add_argument("--temperature", type=float, default=2.04)
     ap.add_argument("--cam-height", type=float, default=0.24)
     ap.add_argument("--cap", type=float, default=1.5)

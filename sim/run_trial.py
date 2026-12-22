@@ -3,9 +3,10 @@
     source /opt/ros/jazzy/setup.bash
     python3 sim/run_trial.py --ahead 4 --pole-ahead 2 --label rule      # system python
 
-Goal and pole are given RELATIVE to the robot's start pose (metres straight ahead), because the
-Nav2 map frame is NOT the Gazebo world frame (depot map origin is offset), so world (-4, 0) is
-not map (-4, 0). Spawn the pole 2 m ahead in Gazebo (world -6, 0 for the default spawn).
+Everything is in the ODOM frame: odometry starts at the spawn pose (world (-8, 0), facing +x),
+so "ahead" = odom +x no matter how the 2D Pose Estimate was clicked (a wrong click once put the
+goal and the assumed pole 168 deg off). Run it on a FRESH launch (robot still at spawn).
+Spawn the pole 2 m ahead in Gazebo: world (-6, 0) = odom (2, 0).
 
 Clearance = min distance from base_link (map frame, via TF/AMCL) to the pole centre, minus the
 TB4 radius (0.17 m) and the pole radius (0.02 m). <= 0 means contact (a collision).
@@ -34,9 +35,9 @@ class Trial(Node):
         self.client = ActionClient(self, NavigateToPose, "navigate_to_pose")
 
     def pose(self):
-        """(x, y, yaw) of base_link in map, or None if TF isn't ready."""
+        """(x, y, yaw) of base_link in odom, or None if TF isn't ready."""
         try:
-            tr = self.tf.lookup_transform("map", "base_link", Time()).transform
+            tr = self.tf.lookup_transform("odom", "base_link", Time()).transform
         except Exception:
             return None
         q = tr.rotation
@@ -56,18 +57,19 @@ def main():
     n = Trial()
     n.client.wait_for_server()
     start = None
-    while start is None:                                   # wait for AMCL's map->base_link
+    while start is None:                                   # wait for odom->base_link
         rclpy.spin_once(n, timeout_sec=0.1)
         start = n.pose()
     x0, y0, yaw0 = start
-    gx, gy = x0 + a.ahead * math.cos(yaw0), y0 + a.ahead * math.sin(yaw0)
-    pole = (x0 + a.pole_ahead * math.cos(yaw0), y0 + a.pole_ahead * math.sin(yaw0))
-    print(f"start map ({x0:.2f}, {y0:.2f}, yaw {math.degrees(yaw0):.0f} deg) -> goal ({gx:.2f}, {gy:.2f}), "
-          f"pole assumed at ({pole[0]:.2f}, {pole[1]:.2f})")
+    if math.hypot(x0, y0) > 0.3 or abs(yaw0) > 0.2:
+        print(f"WARNING: robot not at spawn (odom {x0:.2f}, {y0:.2f}, yaw {math.degrees(yaw0):.0f} deg): relaunch")
+    gx, gy, pole = a.ahead, 0.0, (a.pole_ahead, 0.0)       # odom frame = world shifted to spawn
+    print(f"start odom ({x0:.2f}, {y0:.2f}, yaw {math.degrees(yaw0):.0f} deg) -> goal ({gx:.2f}, 0), "
+          f"pole at ({pole[0]:.2f}, 0)")
     goal = NavigateToPose.Goal()
-    goal.pose.header.frame_id = "map"
+    goal.pose.header.frame_id = "odom"                     # Nav2 transforms it to map itself
     goal.pose.pose.position.x, goal.pose.pose.position.y = gx, gy
-    goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(yaw0 / 2), math.cos(yaw0 / 2)
+    goal.pose.pose.orientation.w = 1.0
     fut = n.client.send_goal_async(goal)
     rclpy.spin_until_future_complete(n, fut)
     handle = fut.result()

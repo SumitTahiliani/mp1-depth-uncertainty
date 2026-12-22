@@ -261,3 +261,27 @@ One entry per choice: **what** → **why** → **alternative** → **evidence** 
   - **Plain got stuck the same way.** So the blocker is the phantom rate of the domain-shifted depth itself, not only the rule's mark-only asymmetry. Network-only navigation isn't viable with this model on a 0.24 m camera.
   - **Lesson:** "uncertain points may only mark" is safe against missed obstacles, but with a domain-shifted network the phantoms accumulate and nothing clears them. The asymmetry needs a decay, i.e. `observation_persistence` > 0 or a short-memory obstacle layer, and fewer phantoms to begin with.
   - **v2 fix path:** fine-tune on low-camera (sim) data so phantoms drop at the source; time-decayed marking; fuse with the LiDAR, so the network adds thin and overhanging obstacles the 2D scan misses instead of being the only sensor.
+
+## 19. Sim fine-tuning of the heads (timeboxed: one day, Dec 22–23)
+- **Why:** geometry fixed the global scale but not the phantoms. Both closed-loop modes got stuck (#18). The viewpoint gap (0.24 m camera, f 443.6, 30 m warehouse) needs data.
+- **Data:** `sim/collect_dataset.py` teleports the TB4 to random level poses (`gz set_pose`) and saves RGB + GT depth: **depot** (train; last 10% = sim val) and **warehouse** (held-out world, test). No driving.
+- **Training:** `mp1.finetune_sim`.
+  - Each of the 3 heads starts from its NYU checkpoint, backbone frozen, β-NLL.
+  - It alternates sim steps (input upsampled 320×240 → 640×480 exactly as at deployment; target valid 0.3–20 m) with NYU replay steps (795 labeled frames, weight 0.5), so the head doesn't forget NYU.
+- **Deployment:** mode "none", with no focal factor and no floor scale. The floor scale should come out ≈ 1, a free sanity check.
+- **Evaluation:** `mp1.sim_eval` on warehouse (never seen), NYU+floor vs sim-tuned. Report AbsRel, phantom rates at 1.5 m, and T fitted on depot val. NYU regression: `mp1.ensemble --split test` with the sim heads.
+- **Stop rule:** if warehouse AbsRel isn't clearly below 0.225, or the robot still fences itself in, stop and ship #18 as is.
+- **Results (Dec 23):**
+  - Depot sim val AbsRel (raw NYU head → fine-tuned): 1.305 / 1.226 / 1.395 → **0.092 / 0.090 / 0.090** (3 heads). Most of the gain came in epoch 0, plateau by epoch 2. NYU replay loss crept −0.18 → −0.16 (mild forgetting; NYU test check pending).
+  - **Warehouse (held-out world, 200 frames, GT < 10 m):**
+
+    | model | AbsRel | δ1 | floor s | real obst. marked @1.5 m | far phantoms | floor phantoms | T_fit (raw σ) |
+    |---|---|---|---|---|---|---|---|
+    | NYU heads + ×0.855 + floor scale | 0.446 | 0.348 | 0.462 | 84.7% | 26.2% | 29.8% | 8.03 |
+    | **sim-fine-tuned, raw** | **0.261** | **0.595** | **0.952** | 35.9% | **1.3%** | **1.9%** | 2.96 |
+
+  - **Phantoms, the cause of the stuck robot, drop ~15×** (far 26 → 1.3%, floor 30 → 1.9%). Floor s ≈ 0.95: the head learned the robot's camera scale itself.
+  - **Generalisation gap:** 0.09 (depot) vs 0.26 (warehouse). It partly memorised the depot: 1,350 frames from one building. More varied worlds would close it.
+  - **Real-obstacle marking falls 85 → 36%.** The NYU number is inflated by squashed depth marking everything near, but 36% is a real risk: obstacles near the cap read too far. The costmap rule must handle it (near edge with σ, conservative cap).
+  - **Closed loop, plain baseline + fine-tuned heads (depot, T = 1.22 from depot val, where ±1σ/±2σ = 0.681/0.954):** **SUCCEEDED** in 8.6 s, path 3.80 m for a 4 m goal. Sumit also dropped random obstacles and it navigated. **No more fencing-in.** The clearance number (−0.16 m) is invalid: the trial then used the map frame with a mis-clicked heading (168°). `run_trial.py` now uses odom. The rerun was skipped.
+  - **Stop rule:** the warehouse AbsRel 0.261 is not below the 0.225 threshold. That threshold came from 3 depot frames with a < 5 m mask, not comparable; the fair same-frames baseline is 0.446. The second criterion (does the robot still fence itself in?) is next.

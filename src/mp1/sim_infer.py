@@ -152,7 +152,8 @@ def analyse(name, rgb, gt, mu, sigma, out_png, title):
                 ratio_left_centre_right=ratio_lcr, obstacle=obst)
 
 
-def marking_diagnostics(gt, mu, sigma, K, cam_h, caps=(1.0, 1.5, 2.0, 2.5), min_h=0.05, max_h=0.5):
+def marking_diagnostics(gt, mu, sigma, K, cam_h, caps=(1.0, 1.5, 2.0, 2.5), min_h=0.05, max_h=0.5,
+                        verbose=True):
     """Evidence for the costmap rule (DECISIONS #16/#18), using GT ONLY to score.
     Each pixel's predicted 3D point has height above the floor
         height = cam_h - Z * (v - cy) / fy          (level camera; v - cy > 0 = below centre)
@@ -174,7 +175,8 @@ def marking_diagnostics(gt, mu, sigma, K, cam_h, caps=(1.0, 1.5, 2.0, 2.5), min_
     far = gtf > 5.0
     floor = np.isfinite(gtf) & (gtf <= 5.0) & (h_gt < min_h)
     sig_pct = np.percentile(sigma, [50, 90, 99])
-    print(f"{'':10s} sigma (log, after T) p50/p90/p99 = "
+    if verbose:
+        print(f"{'':10s} sigma (log, after T) p50/p90/p99 = "
           + "/".join(f"{s:.2f}" for s in sig_pct)
           + "   [±% = exp(sigma)-1: " + "/".join(f"{100*(math.exp(s)-1):.0f}%" for s in sig_pct) + "]")
     out = {}
@@ -184,7 +186,8 @@ def marking_diagnostics(gt, mu, sigma, K, cam_h, caps=(1.0, 1.5, 2.0, 2.5), min_
         fp_far, fp_floor = marks & far, marks & floor
         hi = sigma > sig_pct[1]
         n_ph = fp_far.sum() + fp_floor.sum()
-        print(f"{'':10s} cap {cap:.1f} m: real obstacle px marked {marks[real].mean()*100 if real.any() else float('nan'):5.1f}% | far phantoms "
+        if verbose:
+            print(f"{'':10s} cap {cap:.1f} m: real obstacle px marked {marks[real].mean()*100 if real.any() else float('nan'):5.1f}% | far phantoms "
               f"{fp_far.sum()/max(far.sum(),1)*100:5.1f}% of far px | floor phantoms "
               f"{fp_floor.sum()/max(floor.sum(),1)*100:5.1f}% of floor px | phantoms with sigma>p90: "
               f"{((fp_far | fp_floor) & hi).sum()/max(n_ph,1)*100:4.0f}%")
